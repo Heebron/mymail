@@ -581,3 +581,7 @@ not include this standalone module. `MYMAIL_TEST_SENDER` supplies the sender
 address, while `MYMAIL_TEST_USERNAME` and `MYMAIL_TEST_ADDRESS` supply the
 test mailbox credentials without storing personal identifiers in the
 repository.
+
+### Services
+[Email Setup Test](https://emailsetuptest.com/) is a web site that generates a unique email address to wich you send an
+emil. It processes that email and gives a deliverability report.
