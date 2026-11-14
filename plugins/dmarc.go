@@ -19,7 +19,6 @@ import (
 	"mime/quotedprintable"
 	"net/mail"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -43,12 +42,8 @@ type DMARCReportProcessor struct {
 }
 
 // NewDMARCReportProcessor constructs the built-in DMARC report processor.
-func NewDMARCReportProcessor(logger *slog.Logger) *DMARCReportProcessor {
-	if logger == nil {
-		logger = slog.Default()
-	}
+func NewDMARCReportProcessor() *DMARCReportProcessor {
 	return &DMARCReportProcessor{
-		logger:         logger,
 		maxReportSize:  dmarcDefaultReportLimit,
 		maxMessageSize: dmarcDefaultMessageLimit,
 	}
@@ -59,27 +54,29 @@ func (p *DMARCReportProcessor) Name() string { return "dmarc" }
 
 // Initialize applies optional positive byte limits for decompressed reports and
 // total messages. The defaults are 10 MiB and 25 MiB respectively.
-func (p *DMARCReportProcessor) Initialize(ctx context.Context, settings map[string]string) error {
+func (p *DMARCReportProcessor) Initialize(ctx context.Context, logger *slog.Logger, settings map[string]any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if p == nil {
 		return errors.New("nil DMARC report processor")
 	}
-	for key, target := range map[string]*int64{
-		"max_report_size":  &p.maxReportSize,
-		"max_message_size": &p.maxMessageSize,
-	} {
-		value := strings.TrimSpace(settings[key])
-		if value == "" {
-			continue
-		}
-		limit, err := strconv.ParseInt(value, 10, 64)
-		if err != nil || limit <= 0 || limit == dmarcMaxInt64 {
-			return fmt.Errorf("invalid DMARC %s %q: must be a positive byte count", key, value)
-		}
-		*target = limit
+	p.logger = logger
+
+	if v, ok := settings["max_report_size"].(int64); ok {
+		p.maxReportSize = v
 	}
+	if p.maxReportSize <= 0 || p.maxReportSize == dmarcMaxInt64 {
+		return fmt.Errorf("invalid DMARC max_report_size %d: must be a positive byte count", p.maxReportSize)
+	}
+
+	if v, ok := settings["max_message_size"].(int64); ok {
+		p.maxMessageSize = v
+	}
+	if p.maxMessageSize <= 0 || p.maxMessageSize == dmarcMaxInt64 {
+		return fmt.Errorf("invalid DMARC max_message_size %d: must be a positive byte count", p.maxMessageSize)
+	}
+
 	return nil
 }
 
@@ -764,5 +761,3 @@ func headerHasField(header []byte, wanted string) bool {
 	}
 	return false
 }
-
-var _ Processor = (*DMARCReportProcessor)(nil)

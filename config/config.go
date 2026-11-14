@@ -12,11 +12,12 @@ import (
 	"strings"
 	"sync"
 
-	"golang.org/x/crypto/bcrypt"
-	"gopkg.in/yaml.v3"
 	"mymail/auth"
 	"mymail/dkim"
 	"mymail/plugins"
+
+	"golang.org/x/crypto/bcrypt"
+	"gopkg.in/yaml.v3"
 )
 
 // User contains one login account, its mailbox mapping, and aliases.
@@ -214,14 +215,6 @@ func (c *Config) expandEnvironment() {
 			user.Aliases[index] = expandEnvironment(alias)
 		}
 		c.Users[username] = user
-	}
-	for index := range c.Plugins {
-		for whitelistIndex, address := range c.Plugins[index].Whitelist {
-			c.Plugins[index].Whitelist[whitelistIndex] = expandEnvironment(address)
-		}
-		for key, value := range c.Plugins[index].Config {
-			c.Plugins[index].Config[key] = expandEnvironment(value)
-		}
 	}
 }
 

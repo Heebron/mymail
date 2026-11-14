@@ -401,7 +401,9 @@ func TestSMTPStoresLocalMailboxWhenSplitForwardConfigured(t *testing.T) {
 
 func (p *countingProcessor) Name() string { return "counting" }
 
-func (p *countingProcessor) Initialize(context.Context, map[string]string) error { return nil }
+func (p *countingProcessor) Initialize(context.Context, *slog.Logger, map[string]any) error {
+	return nil
+}
 
 func (p *countingProcessor) Process(context.Context, *plugins.Message) (plugins.Result, error) {
 	p.calls++
@@ -410,7 +412,9 @@ func (p *countingProcessor) Process(context.Context, *plugins.Message) (plugins.
 
 func (p *mailboxProcessor) Name() string { return "mailbox" }
 
-func (p *mailboxProcessor) Initialize(context.Context, map[string]string) error { return nil }
+func (p *mailboxProcessor) Initialize(context.Context, *slog.Logger, map[string]any) error {
+	return nil
+}
 
 func (p *mailboxProcessor) Process(_ context.Context, message *plugins.Message) (plugins.Result, error) {
 	p.mailboxes = append(p.mailboxes, message.Mailbox)
@@ -421,7 +425,9 @@ func (p *mailboxProcessor) Process(_ context.Context, message *plugins.Message) 
 
 func (p *failingProcessor) Name() string { return "broken" }
 
-func (p *failingProcessor) Initialize(context.Context, map[string]string) error { return nil }
+func (p *failingProcessor) Initialize(context.Context, *slog.Logger, map[string]any) error {
+	return nil
+}
 
 func (p *failingProcessor) Process(_ context.Context, message *plugins.Message) (plugins.Result, error) {
 	message.Data = []byte("plugin replacement")
@@ -454,14 +460,14 @@ func TestSMTPProcessesEachLocalMailboxSeparately(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	processors := plugins.New(slog.Default())
 	processor := &mailboxProcessor{}
-	processors := plugins.New()
-	if err := processors.Add(processor); err != nil {
+	if err := processor.Initialize(context.Background(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if failures := processors.Initialize(context.Background()); len(failures) != 0 {
-		t.Fatalf("initialization failures = %#v", failures)
-	}
+
+	processors.Add(processor, nil)
+
 	server := &Server{Store: store, Processors: processors}
 	tx := transaction{
 		from:            "sender@example.test",
@@ -513,15 +519,12 @@ func TestSMTPPluginWhitelistUsesEachLocalEnvelopeRecipient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	processors := plugins.New(slog.Default())
 	processor := &mailboxProcessor{}
-	processors := plugins.New()
-	if err := processors.Add(processor); err != nil {
+	if err = processor.Initialize(context.Background(), slog.Default(), nil); err != nil {
 		t.Fatal(err)
 	}
-	configured := []plugins.PluginConfig{{Name: "mailbox", Whitelist: []string{"alice@example.test"}}}
-	if failures := processors.Initialize(context.Background(), configured); len(failures) != 0 {
-		t.Fatalf("initialization failures = %#v", failures)
-	}
+	processors.Add(processor, map[string]struct{}{"alice@example.test": struct{}{}})
 	server := &Server{Store: store, Processors: processors}
 	tx := transaction{
 		from:            "sender@example.test",
@@ -546,7 +549,9 @@ func TestSMTPPluginWhitelistUsesEachLocalEnvelopeRecipient(t *testing.T) {
 
 func (p *folderProcessor) Name() string { return "folder" }
 
-func (p *folderProcessor) Initialize(context.Context, map[string]string) error { return nil }
+func (p *folderProcessor) Initialize(context.Context, *slog.Logger, map[string]any) error {
+	return nil
+}
 
 func (p *folderProcessor) Process(context.Context, *plugins.Message) (plugins.Result, error) {
 	return plugins.Result{Decision: plugins.Accept, Folder: p.folder}, nil
@@ -734,14 +739,12 @@ func TestSMTPDeliveryReachesResolvedInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	processors := plugins.New()
+	processors := plugins.New(slog.Default())
 	processor := &countingProcessor{}
-	if err := processors.Add(processor); err != nil {
+	if err = processor.Initialize(context.Background(), slog.Default(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if failures := processors.Initialize(context.Background()); len(failures) != 0 {
-		t.Fatalf("processor initialization failures = %#v", failures)
-	}
+	processors.Add(processor, nil)
 	server := &Server{
 		Hostname:   "mail.example.test",
 		Store:      store,
@@ -844,13 +847,12 @@ func TestPluginDeliveryCreatesMissingFolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	processors := plugins.New()
-	if err := processors.Add(&folderProcessor{folder: "PluginArchive"}); err != nil {
+	processors := plugins.New(slog.Default())
+	processor := &folderProcessor{folder: "PluginArchive"}
+	if err = processor.Initialize(context.Background(), slog.Default(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if failures := processors.Initialize(context.Background()); len(failures) != 0 {
-		t.Fatalf("initialization failures = %#v", failures)
-	}
+	processors.Add(processor, nil)
 	message := &plugins.Message{Data: []byte("Subject: plugin folder\r\n\r\nbody")}
 	result := processors.Process(context.Background(), message)
 	if result.Decision != plugins.Accept || message.Folder != "PluginArchive" {
@@ -883,14 +885,12 @@ func TestSMTPPluginErrorLogsAndDeliversOriginalMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	processors := plugins.New()
+	processors := plugins.New(slog.Default())
 	processor := &failingProcessor{err: fmt.Errorf("service unavailable")}
-	if err := processors.Add(processor); err != nil {
+	if err = processor.Initialize(context.Background(), slog.Default(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if failures := processors.Initialize(context.Background()); len(failures) != 0 {
-		t.Fatalf("processor initialization failures = %#v", failures)
-	}
+	processors.Add(processor, nil)
 	server := &Server{
 		Hostname:   "mail.example.test",
 		Store:      store,
@@ -975,14 +975,12 @@ func TestSMTPDeliveryForwardsUnknownDomainToMX(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	processors := plugins.New()
+	processors := plugins.New(slog.Default())
 	processor := &countingProcessor{}
-	if err := processors.Add(processor); err != nil {
+	if err := processor.Initialize(context.Background(), slog.Default(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if failures := processors.Initialize(context.Background()); len(failures) != 0 {
-		t.Fatalf("processor initialization failures = %#v", failures)
-	}
+	processors.Add(processor, nil)
 	server := &Server{
 		Hostname:   "mail.local.test",
 		Store:      store,
@@ -1738,18 +1736,16 @@ func TestSMTPSpamdTrainingDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Ensure("kpratt"); err != nil {
+	if err = store.Ensure("kpratt"); err != nil {
 		t.Fatal(err)
 	}
 
-	processors := plugins.New()
-	spamdPlugin := plugins.NewSpamdClient(spamdListener.Addr().String())
-	if err := processors.Add(spamdPlugin); err != nil {
+	processors := plugins.New(slog.Default())
+	spamdPlugin := plugins.NewSpamdClient()
+	if err = spamdPlugin.Initialize(context.Background(), slog.Default(), map[string]any{"address": spamdListener.Addr().String()}); err != nil {
 		t.Fatal(err)
 	}
-	if failures := processors.Initialize(context.Background()); len(failures) != 0 {
-		t.Fatalf("processor initialization failures = %#v", failures)
-	}
+	processors.Add(spamdPlugin, nil)
 
 	server := &Server{
 		Hostname:   "thepratts.info",

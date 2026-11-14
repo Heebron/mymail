@@ -213,27 +213,6 @@ func loadSplitTLSConfig(cfg *config.Config, logger *slog.Logger) (*tls.Config, e
 	return tlsConfig, nil
 }
 
-func registerConfiguredPlugins(processors *plugins.Chain, configured []config.PluginConfig, logger *slog.Logger) error {
-	if processors == nil {
-		return errors.New("nil processor chain")
-	}
-	for _, pluginConfig := range configured {
-		var processor plugins.Processor
-		switch pluginConfig.Name {
-		case "spamd":
-			processor = plugins.NewSpamdClient("")
-		case "dmarc":
-			processor = plugins.NewDMARCReportProcessor(logger)
-		default:
-			return fmt.Errorf("unsupported plugin %q", pluginConfig.Name)
-		}
-		if err := processors.Add(processor); err != nil {
-			return fmt.Errorf("register plugin %q: %w", pluginConfig.Name, err)
-		}
-	}
-	return nil
-}
-
 func main() {
 	configPath := flag.String("config", "/etc/mymail/config.yaml", "path to the YAML configuration")
 	showVersion := flag.Bool("version", false, "print the MyMail version and exit")
@@ -429,12 +408,12 @@ func main() {
 		return cfg.Authenticate(username, password)
 	}
 
-	processors := plugins.New()
-	processors.SetLogger(logger)
-	if err := registerConfiguredPlugins(processors, cfg.Plugins, logger); err != nil {
-		fatal("plugin registration failed", "error", err)
-	}
+	processors := plugins.New(logger)
+
 	ctx, cancel := context.WithCancel(context.Background())
+
+	processors.Initialize(ctx, cfg.Plugins)
+
 	shutdownSignals := make(chan os.Signal, 1)
 	signal.Notify(shutdownSignals, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(shutdownSignals)

@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -22,7 +21,6 @@ import (
 	"time"
 
 	"mymail/config"
-	"mymail/plugins"
 )
 
 func TestConfigLogUsersRedactsPasswords(t *testing.T) {
@@ -124,28 +122,6 @@ func TestLogCleartextPasswordWarnings(t *testing.T) {
 		if strings.Contains(output.String(), secret) {
 			t.Fatalf("cleartext password warning contains credential material %q: %s", secret, output.String())
 		}
-	}
-}
-
-func TestRegisterConfiguredPlugins(t *testing.T) {
-	processors := plugins.New()
-	if err := registerConfiguredPlugins(processors, []config.PluginConfig{{Name: "spamd"}, {Name: "dmarc"}}, nil); err != nil {
-		t.Fatal(err)
-	}
-
-	failures := processors.Initialize(context.Background(), []config.PluginConfig{{
-		Name:   "spamd",
-		Config: map[string]string{"timeout": "invalid"},
-	}, {
-		Name:   "dmarc",
-		Config: map[string]string{"max_report_size": "0"},
-	}})
-	failedNames := make(map[string]bool, len(failures))
-	for _, failure := range failures {
-		failedNames[failure.Processor.Name()] = true
-	}
-	if len(failures) != 2 || !failedNames["spamd"] || !failedNames["dmarc"] {
-		t.Fatalf("initialization failures = %#v, want spamd and dmarc failures", failures)
 	}
 }
 

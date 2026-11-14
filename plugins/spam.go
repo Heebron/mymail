@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
@@ -42,13 +43,9 @@ type SpamdClient struct {
 
 // NewSpamdClient creates a client for a spamd TCP listener. An empty address
 // uses spamd's conventional loopback address, 127.0.0.1:783.
-func NewSpamdClient(address string) *SpamdClient {
-	address = strings.TrimSpace(address)
-	if address == "" {
-		address = defaultSpamdAddress
-	}
+func NewSpamdClient() *SpamdClient {
 	return &SpamdClient{
-		address:        address,
+		address:        defaultSpamdAddress,
 		timeout:        defaultSpamdTimeout,
 		maxMessageSize: defaultSpamdMessageMax,
 	}
@@ -60,36 +57,33 @@ func (c *SpamdClient) Name() string { return "spamd" }
 // Initialize applies optional settings. Supported settings are address, user,
 // timeout, and max_message_size. Duration values use Go duration syntax and
 // max_message_size is a positive byte count.
-func (c *SpamdClient) Initialize(ctx context.Context, settings map[string]string) error {
+func (c *SpamdClient) Initialize(ctx context.Context, _ *slog.Logger, settings map[string]any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if c == nil {
 		return errors.New("nil spamd client")
 	}
-	if address := strings.TrimSpace(settings["address"]); address != "" {
-		c.address = address
+
+	safeTrimString(settings["address"], func(s string) { c.address = s })
+
+	if err := safeDurationFromString(settings["timeout"], func(d time.Duration) { c.timeout = d }); err != nil {
+		return fmt.Errorf("invalid spamd timeout %q: error: %w", settings["timeout"], err)
 	}
-	if user, ok := settings["user"]; ok {
+
+	if user, ok := settings["user"].(string); ok {
 		user = strings.TrimSpace(user)
 		if strings.ContainsAny(user, "\r\n") {
 			return errors.New("spamd user contains a newline")
 		}
 		c.user = user
 	}
-	if value := strings.TrimSpace(settings["timeout"]); value != "" {
-		timeout, err := time.ParseDuration(value)
-		if err != nil || timeout <= 0 {
-			return fmt.Errorf("invalid spamd timeout %q", value)
+
+	if value, ok := settings["max_message_size"].(int64); ok {
+		if value <= 0 {
+			return fmt.Errorf("invalid spamd max_message_size %d", value)
 		}
-		c.timeout = timeout
-	}
-	if value := strings.TrimSpace(settings["max_message_size"]); value != "" {
-		maxMessageSize, err := strconv.ParseInt(value, 10, 64)
-		if err != nil || maxMessageSize <= 0 {
-			return fmt.Errorf("invalid spamd max_message_size %q", value)
-		}
-		c.maxMessageSize = maxMessageSize
+		c.maxMessageSize = value
 	}
 	return nil
 }
