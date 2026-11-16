@@ -412,8 +412,6 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	processors.Initialize(ctx, cfg.Plugins)
-
 	shutdownSignals := make(chan os.Signal, 1)
 	signal.Notify(shutdownSignals, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(shutdownSignals)
@@ -426,7 +424,9 @@ func main() {
 		case <-ctx.Done():
 		}
 	}()
+
 	processors.Initialize(ctx, cfg.Plugins)
+
 	authConfig := cfg.AuthThrottle
 	authConfig.Logger = logger
 	authLimiter := auth.NewLimiter(authConfig)
