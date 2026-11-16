@@ -103,9 +103,13 @@ type Server struct {
 	// SplitForward, when non-nil, replaces the default MX-based forwarding.
 	// It is used in split mode to send mail over the TLS link to the peer.
 	SplitForward SplitForwarder
-	activeMu     sync.Mutex
-	active       map[net.Conn]struct{}
-	activeWG     sync.WaitGroup
+	// RecipientsUnavailable reports whether local recipient information is
+	// temporarily unavailable. Unauthenticated RCPT commands are deferred while
+	// it returns true.
+	RecipientsUnavailable func() bool
+	activeMu              sync.Mutex
+	active                map[net.Conn]struct{}
+	activeWG              sync.WaitGroup
 }
 
 // ListenAndServe listens until ctx is canceled or the listener fails. Active
@@ -458,6 +462,9 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 					tx.localRecipients = append(tx.localRecipients, address)
 					logger.Info("SMTP recipient accepted", "remote_addr", remoteAddr, "recipient", address, "route", "local", "mailbox", mailbox)
 				}
+			} else if !authenticated && s.RecipientsUnavailable != nil && s.RecipientsUnavailable() {
+				logger.Warn("SMTP recipient rejected", "remote_addr", remoteAddr, "recipient", address, "reason", "local mailboxes temporarily unavailable")
+				_ = write("451 4.3.0 local mailboxes temporarily unavailable")
 			} else if domain, ok := recipientDomain(address); ok && s.LocalDomain != nil && !s.LocalDomain(domain) {
 				if !authenticated {
 					logger.Warn("SMTP recipient rejected", "remote_addr", remoteAddr, "recipient", address, "reason", "authentication required for forwarding")

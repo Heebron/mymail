@@ -519,10 +519,11 @@ func (l *link) close() {
 // Server listens for incoming TLS connections from the peer side and dispatches
 // SendRequest frames to the provided Deliver callback.
 //
-// In the remote role the server accepts exactly one connection at a time.
-// When a connection is established, OnConnected is called (if set). When the
-// connection drops, OnDisconnected is called. The remote can use these hooks
-// to gate SMTP acceptance and refresh its mailbox cache.
+// In the remote role the server keeps one active peer connection at a time.
+// When a connection completes its handshake, it replaces the previous active
+// connection and OnConnected is called (if set). When the active connection
+// drops, OnDisconnected is called. The remote can use these hooks to gate SMTP
+// acceptance and refresh its mailbox cache.
 type Server struct {
 	Addr      string
 	TLSConfig *tls.Config
@@ -553,17 +554,20 @@ type Server struct {
 	OnTLSCertificate func(certPEM, keyPEM []byte) error
 
 	// OnConnected is called when a peer connection completes its handshake
-	// successfully. Only one peer can be connected at a time; a new
-	// connection will reject the peer if one is already connected.
+	// successfully. Only one peer can be connected at a time; a newly
+	// authenticated peer replaces the previous connection. Connections that
+	// fail the TLS or split handshake never affect the active peer.
 	OnConnected func()
 
-	// OnDisconnected is called when a connected peer disconnects. The server
-	// clears its mailbox cache and notifies via this callback.
+	// OnDisconnected is called when the active peer disconnects without being
+	// replaced. The server clears its mailbox cache and notifies via this
+	// callback.
 	OnDisconnected func()
 
 	activeMu sync.Mutex
-	active   net.Conn // only one active connection at a time
-	activeLn *link    // the multiplexed link wrapper
+	conns    map[net.Conn]struct{} // all accepted connections, including handshakes
+	active   net.Conn              // only one active connection at a time
+	activeLn *link                 // the multiplexed link wrapper
 	activeWG sync.WaitGroup
 	ctx      context.Context // set by ListenAndServe, used by handleConn
 }
@@ -620,29 +624,31 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 
 func (s *Server) track(c net.Conn) {
 	s.activeMu.Lock()
-	s.active = c
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]struct{})
+	}
+	s.conns[c] = struct{}{}
 	s.activeWG.Add(1)
 	s.activeMu.Unlock()
 }
 
 func (s *Server) untrack(c net.Conn) {
 	s.activeMu.Lock()
-	if s.active == c {
-		s.active = nil
-		s.activeLn = nil
-	}
+	delete(s.conns, c)
 	s.activeMu.Unlock()
 	s.activeWG.Done()
 }
 
 func (s *Server) closeActive() {
 	s.activeMu.Lock()
-	if s.active != nil {
-		_ = s.active.Close()
-		s.active = nil
-		s.activeLn = nil
+	connections := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		connections = append(connections, c)
 	}
 	s.activeMu.Unlock()
+	for _, c := range connections {
+		_ = c.Close()
+	}
 }
 
 // HasActiveConnection reports whether a peer is currently connected.
@@ -689,12 +695,8 @@ func (s *Server) Authenticate(ctx context.Context, username, password string) (b
 
 func (s *Server) handleConn(c net.Conn) {
 	defer func() {
-		c.Close()
-		s.activeMu.Lock()
-		if s.active == c {
-			s.activeLn = nil
-		}
-		s.activeMu.Unlock()
+		_ = c.Close()
+		s.release(c)
 	}()
 	remote := c.RemoteAddr().String()
 	s.Logger.Info("split connection accepted", "remote", remote)
@@ -716,7 +718,6 @@ func (s *Server) handleConn(c net.Conn) {
 			attrs = append(attrs, certificateLogAttrs("server_certificate", configuredCertificate(s.TLSConfig))...)
 			attrs = append(attrs, certificateLogAttrs("client_certificate", verificationCertificate(err))...)
 			s.Logger.Warn("split TLS handshake failed", attrs...)
-			s.onDisconnected()
 			return
 		}
 		if err := tlsConn.SetDeadline(time.Time{}); err != nil {
@@ -746,16 +747,6 @@ func (s *Server) handleConn(c net.Conn) {
 		s.Logger.Info("split client DN verified", "dn", clientDN)
 	}
 
-	// Reject if another connection is already active.
-	s.activeMu.Lock()
-	if s.active != c {
-		s.activeMu.Unlock()
-		s.Logger.Warn("split connection rejected: another peer is already connected")
-		c.Close()
-		return
-	}
-	s.activeMu.Unlock()
-
 	reader := bufio.NewReader(c)
 	writer := bufio.NewWriter(c)
 
@@ -763,37 +754,31 @@ func (s *Server) handleConn(c net.Conn) {
 	// magic number and version back.
 	if err := writeFrame(writer, TypeHandshake, marshalHandshake(s.Version)); err != nil {
 		s.Logger.Warn("split handshake write error", "remote", remote, "error", err)
-		s.onDisconnected()
 		return
 	}
 	frameType, frameData, err := readFrame(reader)
 	if err != nil {
 		s.Logger.Warn("split handshake read error", "remote", remote, "error", err)
-		s.onDisconnected()
 		return
 	}
 	if frameType != TypeHandshake {
 		s.Logger.Warn("split expected handshake, got different type",
 			"remote", remote, "type", fmt.Sprintf("0x%02x", frameType))
-		s.onDisconnected()
 		return
 	}
 	peer, err := parseHandshake(frameData)
 	if err != nil {
 		s.Logger.Warn("split handshake payload malformed", "remote", remote, "length", len(frameData), "error", err)
-		s.onDisconnected()
 		return
 	}
 	if peer.magic != ProtocolMagic {
 		s.Logger.Warn("split handshake magic mismatch",
 			"remote", remote, "expected", fmt.Sprintf("0x%08X", ProtocolMagic), "got", fmt.Sprintf("0x%08X", peer.magic))
-		s.onDisconnected()
 		return
 	}
 	if !peer.matches(s.Version) {
 		s.Logger.Error("split version mismatch, closing connection from local",
 			"remote", remote, "local_version", peer.displayVersion(), "remote_version", displayVersion(s.Version))
-		s.onDisconnected()
 		return
 	}
 	s.Logger.Info("split handshake completed", "remote", remote, "version", displayVersion(s.Version))
@@ -801,8 +786,14 @@ func (s *Server) handleConn(c net.Conn) {
 	// Create the multiplexed link wrapper and start the reader loop.
 	ln := newLink(c, s.Logger, reader, writer, s.Deliver, nil, nil, s.OnMailboxList, s.OnTLSCertificate)
 	s.activeMu.Lock()
+	previous := s.active
+	s.active = c
 	s.activeLn = ln
 	s.activeMu.Unlock()
+	if previous != nil {
+		s.Logger.Warn("split peer replaced by new connection", "remote", remote, "previous_remote", previous.RemoteAddr().String())
+		_ = previous.Close()
+	}
 
 	// Notify that the peer is connected.
 	s.onConnected()
@@ -813,10 +804,24 @@ func (s *Server) handleConn(c net.Conn) {
 	// Wait for the connection to close or the server context to be canceled.
 	select {
 	case <-ln.done:
-		s.onDisconnected()
 	case <-s.ctx.Done():
 		// Shutdown requested — close the connection so the read loop exits.
-		c.Close()
+		_ = c.Close()
+	}
+}
+
+// release clears c as the active peer if it still is, and reports the
+// disconnect. Connections that never became active, or that were replaced by
+// a newer peer, leave the active link and its mailbox cache untouched.
+func (s *Server) release(c net.Conn) {
+	s.activeMu.Lock()
+	wasActive := s.active == c
+	if wasActive {
+		s.active = nil
+		s.activeLn = nil
+	}
+	s.activeMu.Unlock()
+	if wasActive {
 		s.onDisconnected()
 	}
 }

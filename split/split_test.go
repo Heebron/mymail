@@ -407,3 +407,55 @@ func assertSendRequest(t *testing.T, got, want SendRequest) {
 		t.Fatalf("delivered request = %#v, want %#v", got, want)
 	}
 }
+
+func TestSplitNewPeerReplacesActivePeer(t *testing.T) {
+	disconnected := make(chan struct{}, 2)
+	server, _ := startConfiguredTestSplitPair(t,
+		func(context.Context, SendRequest) error { return nil },
+		nil,
+		nil,
+		func(_ context.Context, username, _ string) (bool, error) {
+			return username == "old", nil
+		},
+		func(server *Server) {
+			server.OnDisconnected = func() { disconnected <- struct{}{} }
+		},
+	)
+
+	secondCtx, cancelSecond := context.WithCancel(context.Background())
+	second := &Client{
+		Addr:      server.Addr,
+		TLSConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Version:   server.Version,
+		Authenticate: func(_ context.Context, username, _ string) (bool, error) {
+			return username == "new", nil
+		},
+	}
+	second.Start(secondCtx)
+	t.Cleanup(func() {
+		cancelSecond()
+		second.Wait()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		ok, err := server.Authenticate(ctx, "new", "secret")
+		if err == nil && ok {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("Authenticate() did not reach replacement peer; last result = %t, %v", ok, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case <-disconnected:
+		t.Fatal("replaced peer teardown triggered OnDisconnected")
+	case <-time.After(200 * time.Millisecond):
+	}
+	if !server.HasActiveConnection() {
+		t.Fatal("HasActiveConnection() = false after replacing peer, want true")
+	}
+}

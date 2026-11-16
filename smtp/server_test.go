@@ -1990,3 +1990,83 @@ func testTLSConfig(t *testing.T) *tls.Config {
 	server.Close()
 	return config
 }
+
+func TestSMTPRecipientsUnavailableReturnsTemporaryFailure(t *testing.T) {
+	for _, tt := range []struct {
+		name                  string
+		recipientsUnavailable bool
+		wantResponse          string
+	}{
+		{name: "mailboxes unavailable", recipientsUnavailable: true, wantResponse: "451 4.3.0 local mailboxes temporarily unavailable"},
+		{name: "mailboxes available", recipientsUnavailable: false, wantResponse: "530 5.7.0 authentication required for forwarding"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := &Server{
+				Hostname: "mail.example.test",
+				Resolve:  func(string) (string, bool) { return "", false },
+				LocalDomain: func(string) bool {
+					return false
+				},
+				SplitForward: func(context.Context, string, string, []byte, func(context.Context, string, string, []byte) error) error {
+					return nil
+				},
+				RecipientsUnavailable: func() bool { return tt.recipientsUnavailable },
+				Logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+			}
+			serverConn, clientConn := net.Pipe()
+			defer clientConn.Close()
+			if err := clientConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				server.handle(context.Background(), serverConn)
+				close(done)
+			}()
+
+			reader := bufio.NewReader(clientConn)
+			readReply := func() string {
+				t.Helper()
+				line, err := reader.ReadString('\n')
+				if err != nil {
+					t.Fatal(err)
+				}
+				for len(line) > 3 && line[3] == '-' {
+					line, err = reader.ReadString('\n')
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				return strings.TrimRight(line, "\r\n")
+			}
+			write := func(command string) {
+				t.Helper()
+				if _, err := io.WriteString(clientConn, command+"\r\n"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := readReply(); !strings.HasPrefix(got, "220 ") {
+				t.Fatalf("greeting = %q", got)
+			}
+			write("EHLO localhost")
+			if got := readReply(); !strings.HasPrefix(got, "250 ") {
+				t.Fatalf("EHLO response = %q", got)
+			}
+			write("MAIL FROM:<sender@example.test>")
+			if got := readReply(); !strings.HasPrefix(got, "250 ") {
+				t.Fatalf("MAIL response = %q", got)
+			}
+			write("RCPT TO:<ken@thepratts.us>")
+			if got := readReply(); got != tt.wantResponse {
+				t.Fatalf("RCPT response = %q, want %q", got, tt.wantResponse)
+			}
+
+			_ = clientConn.Close()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("SMTP handler did not stop")
+			}
+		})
+	}
+}

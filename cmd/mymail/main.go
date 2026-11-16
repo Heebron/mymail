@@ -504,6 +504,11 @@ func main() {
 				}
 				return false
 			}
+			srv.RecipientsUnavailable = func() bool {
+				remoteMailboxesMu.Lock()
+				defer remoteMailboxesMu.Unlock()
+				return remoteMailboxes == nil
+			}
 		}
 		return srv
 	}
