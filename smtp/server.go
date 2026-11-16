@@ -584,6 +584,17 @@ func (s *Server) warnIfForwardingSenderIsExternal(tx transaction, data []byte) {
 	if len(tx.forward) == 0 || s.LocalDomain == nil || tx.from == "" {
 		return
 	}
+	hasExternalRecipient := false
+	for _, recipient := range tx.forward {
+		domain, ok := recipientDomain(recipient)
+		if !ok || !s.LocalDomain(domain) {
+			hasExternalRecipient = true
+			break
+		}
+	}
+	if !hasExternalRecipient {
+		return
+	}
 	envelopeDomain, ok := recipientDomain(tx.from)
 	if !ok {
 		return

@@ -265,17 +265,21 @@ func TestRelayDoesNotSignDKIM(t *testing.T) {
 
 func TestForwardingSenderDomainWarning(t *testing.T) {
 	tests := []struct {
-		name        string
-		sender      string
-		message     string
-		wantWarning bool
-		wantHeader  string
-		wantDomain  string
+		name                 string
+		sender               string
+		message              string
+		recipient            string
+		additionalRecipients []string
+		wantWarning          bool
+		wantHeader           string
+		wantDomain           string
 	}{
 		{name: "local envelope and header", sender: "sender@example.test", message: "From: sender@example.test\r\n\r\nbody", wantWarning: false},
 		{name: "foreign envelope", sender: "sender@comcast.net", message: "From: sender@example.test\r\n\r\nbody", wantWarning: true, wantHeader: "sender@example.test", wantDomain: "comcast.net"},
 		{name: "foreign header", sender: "sender@example.test", message: "From: sender@comcast.net\r\n\r\nbody", wantWarning: true, wantHeader: "sender@comcast.net", wantDomain: "comcast.net"},
 		{name: "invalid header falls back to envelope", sender: "sender@comcast.net", message: "From: not-an-address\r\n\r\nbody", wantWarning: true, wantDomain: "comcast.net"},
+		{name: "inbound split delivery to local mailbox", sender: "Pratt-Ken@n-ask.com", message: "From: Pratt-Ken@n-ask.com\r\n\r\nbody", recipient: "ken@example.test", wantWarning: false},
+		{name: "mixed local and external recipients", sender: "Pratt-Ken@n-ask.com", message: "From: Pratt-Ken@n-ask.com\r\n\r\nbody", recipient: "ken@example.test", additionalRecipients: []string{"recipient@remote.test"}, wantWarning: true, wantHeader: "Pratt-Ken@n-ask.com", wantDomain: "n-ask.com"},
 		{name: "null sender", sender: "", message: "From: sender@comcast.net\r\n\r\nbody", wantWarning: false},
 	}
 	for _, tt := range tests {
@@ -288,9 +292,14 @@ func TestForwardingSenderDomainWarning(t *testing.T) {
 				},
 				Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 			}
+			recipients := []string{tt.recipient}
+			if tt.recipient == "" {
+				recipients[0] = "recipient@remote.test"
+			}
+			recipients = append(recipients, tt.additionalRecipients...)
 			err := server.deliverProcessed(context.Background(), transaction{
 				from:    tt.sender,
-				forward: []string{"recipient@remote.test"},
+				forward: recipients,
 			}, nil, []byte(tt.message))
 			if err != nil {
 				t.Fatalf("deliverProcessed() error = %v", err)
