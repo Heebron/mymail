@@ -14,18 +14,13 @@ DIST_DIR ?= dist
 
 BINARIES := mymail mymail-send mymail-password mymail-dkim
 UPX_FLAGS ?= --best --lzma
-GO_SOURCES := $(shell find . -path ./$(DIST_DIR) -prune -o -name '*.go' -print)
+BUILD_INPUTS := $(shell find . -path ./$(DIST_DIR) -prune -o -name '*.go' -print) go.mod go.sum
 
 .PHONY: all build generate image push spamd-image spamd-push compress windows mac raspberry-pi risc-v test vet fmt clean
 
 all: build
 
 build: $(BINARIES)
-
-mymail: $(GO_SOURCES)
-mymail-send: $(GO_SOURCES)
-mymail-password: $(GO_SOURCES)
-mymail-dkim: $(GO_SOURCES)
 
 image:
 	docker build --build-arg VERSION="$(VERSION)" --build-arg BUILT_ON="$(BUILT_ON)" --tag $(IMAGE_TAG) .
@@ -39,16 +34,16 @@ spamd-image:
 spamd-push: spamd-image
 	docker push $(SPAMD_IMAGE_TAG)
 
-mymail:
+mymail: $(BUILD_INPUTS)
 	GOWORK=off $(GO) build -ldflags "-X main.version=$(VERSION) -X main.builtOn=$(BUILT_ON)" -o $@ ./cmd/mymail
 
-mymail-send:
+mymail-send: $(BUILD_INPUTS)
 	GOWORK=off $(GO) build -o $@ ./cmd/mymail-send
 
-mymail-password:
+mymail-password: $(BUILD_INPUTS)
 	GOWORK=off $(GO) build -o $@ ./cmd/mymail-password
 
-mymail-dkim:
+mymail-dkim: $(BUILD_INPUTS)
 	GOWORK=off $(GO) build -o $@ ./cmd/mymail-dkim
 
 windows:
