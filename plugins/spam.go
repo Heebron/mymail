@@ -90,8 +90,10 @@ func (c *SpamdClient) Initialize(ctx context.Context, _ *slog.Logger, settings m
 
 // Process asks spamd to process message.Data. For training messages (indicated
 // by 'spam-' or 'ham-' prefixes in recipient or message header addresses), the
-// forwarded email(s) are sent to spamd to train as spam or ham, and the training
-// output report email is placed in message.Data to be delivered to the inbox.
+// forwarded email(s), including messages extracted from mbox attachments and
+// with SpamAssassin report wrappers removed, are sent to spamd to train as spam
+// or ham, and the training output report email is placed in message.Data to be
+// delivered to the inbox.
 // For all other messages, spamd processes the message and adds X-Spam-* headers.
 func (c *SpamdClient) Process(ctx context.Context, message *Message) (Result, error) {
 	if err := ctx.Err(); err != nil {
@@ -375,6 +377,8 @@ func checkAddressForPrefix(address string) (string, bool) {
 	return "", false
 }
 
+// extractForwardedEmails extracts forwarded messages, unwrapping SpamAssassin
+// reports when they contain the original message.
 func extractForwardedEmails(data []byte) [][]byte {
 	msg, err := mail.ReadMessage(bytes.NewReader(data))
 	if err != nil {
@@ -399,10 +403,60 @@ func extractForwardedEmails(data []byte) [][]byte {
 	} else if strings.EqualFold(mediaType, "message/rfc822") {
 		body, err := io.ReadAll(msg.Body)
 		if err == nil && len(bytes.TrimSpace(body)) > 0 {
-			return [][]byte{body}
+			return [][]byte{unwrapSpamAssassinReport(body)}
+		}
+	} else if isMboxMediaType(mediaType) {
+		body, err := decodeTransferEncoding(msg.Body, msg.Header.Get("Content-Transfer-Encoding"))
+		if err == nil {
+			if emails := splitMbox(body); len(emails) > 0 {
+				for i := range emails {
+					emails[i] = unwrapSpamAssassinReport(emails[i])
+				}
+				return emails
+			}
 		}
 	}
 	return [][]byte{data}
+}
+
+func unwrapSpamAssassinReport(data []byte) []byte {
+	const maxWrapperDepth = 3
+
+	for depth := 0; depth < maxWrapperDepth; depth++ {
+		msg, err := mail.ReadMessage(bytes.NewReader(data))
+		if err != nil {
+			return data
+		}
+		mediaType, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type"))
+		if err != nil || !strings.HasPrefix(mediaType, "multipart/") || params["boundary"] == "" {
+			return data
+		}
+
+		mr := multipart.NewReader(msg.Body, params["boundary"])
+		foundOriginal := false
+		for {
+			part, err := mr.NextPart()
+			if err != nil {
+				break
+			}
+			_, partParams, err := mime.ParseMediaType(part.Header.Get("Content-Type"))
+			if err != nil || !strings.EqualFold(partParams["x-spam-type"], "original") {
+				continue
+			}
+
+			original, err := decodePart(part)
+			if err != nil || len(bytes.TrimSpace(original)) == 0 {
+				return data
+			}
+			data = original
+			foundOriginal = true
+			break
+		}
+		if !foundOriginal {
+			return data
+		}
+	}
+	return data
 }
 
 func extractFromMultipart(r io.Reader, boundary string) [][]byte {
@@ -413,9 +467,13 @@ func extractFromMultipart(r io.Reader, boundary string) [][]byte {
 		if err != nil {
 			break
 		}
-		partType := part.Header.Get("Content-Type")
-		mediaType, params, _ := mime.ParseMediaType(partType)
-		if strings.HasPrefix(mediaType, "multipart/") {
+		mediaType, params, parseErr := mime.ParseMediaType(part.Header.Get("Content-Type"))
+		if parseErr == nil && strings.EqualFold(params["x-spam-type"], "original") {
+			decoded, err := decodePart(part)
+			if err == nil && len(bytes.TrimSpace(decoded)) > 0 {
+				emails = append(emails, unwrapSpamAssassinReport(decoded))
+			}
+		} else if strings.HasPrefix(mediaType, "multipart/") {
 			subBoundary := params["boundary"]
 			if subBoundary != "" {
 				subEmails := extractFromMultipart(part, subBoundary)
@@ -424,7 +482,14 @@ func extractFromMultipart(r io.Reader, boundary string) [][]byte {
 		} else if strings.EqualFold(mediaType, "message/rfc822") {
 			decoded, err := decodePart(part)
 			if err == nil && len(bytes.TrimSpace(decoded)) > 0 {
-				emails = append(emails, decoded)
+				emails = append(emails, unwrapSpamAssassinReport(decoded))
+			}
+		} else if isMboxAttachment(mediaType, params, part.Header.Get("Content-Disposition")) {
+			decoded, err := decodePart(part)
+			if err == nil {
+				for _, email := range splitMbox(decoded) {
+					emails = append(emails, unwrapSpamAssassinReport(email))
+				}
 			}
 		}
 	}
@@ -432,15 +497,118 @@ func extractFromMultipart(r io.Reader, boundary string) [][]byte {
 }
 
 func decodePart(part *multipart.Part) ([]byte, error) {
-	encoding := strings.ToLower(strings.TrimSpace(part.Header.Get("Content-Transfer-Encoding")))
-	var r io.Reader = part
+	return decodeTransferEncoding(part, part.Header.Get("Content-Transfer-Encoding"))
+}
+
+func decodeTransferEncoding(r io.Reader, encoding string) ([]byte, error) {
+	encoding = strings.ToLower(strings.TrimSpace(encoding))
+	decoded := r
 	switch encoding {
 	case "base64":
-		r = base64.NewDecoder(base64.StdEncoding, part)
+		decoded = base64.NewDecoder(base64.StdEncoding, r)
 	case "quoted-printable":
-		r = quotedprintable.NewReader(part)
+		decoded = quotedprintable.NewReader(r)
 	}
-	return io.ReadAll(r)
+	return io.ReadAll(decoded)
+}
+
+func isMboxMediaType(mediaType string) bool {
+	switch strings.ToLower(mediaType) {
+	case "application/mbox", "application/x-mbox", "text/x-mbox":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMboxAttachment(mediaType string, params map[string]string, disposition string) bool {
+	if isMboxMediaType(mediaType) || params["name"] != "" {
+		return true
+	}
+	dispositionType, dispositionParams, err := mime.ParseMediaType(disposition)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(dispositionType, "attachment") || dispositionParams["filename"] != ""
+}
+
+// splitMbox returns the RFC 4155 messages in data, or nil when data does not
+// begin with a valid mbox separator and message header.
+func splitMbox(data []byte) [][]byte {
+	if len(data) == 0 {
+		return nil
+	}
+	lines := strings.SplitAfter(string(data), "\n")
+	first := 0
+	for first < len(lines) && isMboxBlankLine(lines[first]) {
+		first++
+	}
+	if first >= len(lines) || !isMboxSeparator(lines, first) {
+		return nil
+	}
+
+	separators := []int{first}
+	for i := first + 1; i < len(lines); i++ {
+		if isMboxBlankLine(lines[i-1]) && isMboxSeparator(lines, i) {
+			separators = append(separators, i)
+		}
+	}
+
+	messages := make([][]byte, 0, len(separators))
+	for i, separator := range separators {
+		end := len(lines)
+		if i+1 < len(separators) {
+			end = separators[i+1]
+			if end > separator+1 && isMboxBlankLine(lines[end-1]) {
+				end--
+			}
+		}
+		message := []byte(strings.Join(lines[separator+1:end], ""))
+		message = unquoteMboxrd(message)
+		if len(bytes.TrimSpace(message)) > 0 {
+			messages = append(messages, message)
+		}
+	}
+	return messages
+}
+
+func isMboxSeparator(lines []string, index int) bool {
+	if index < 0 || index+1 >= len(lines) || !strings.HasPrefix(mboxLineText(lines[index]), "From ") {
+		return false
+	}
+	return isHeaderFieldLine(mboxLineText(lines[index+1]))
+}
+
+func isHeaderFieldLine(line string) bool {
+	colon := strings.IndexByte(line, ':')
+	if colon <= 0 {
+		return false
+	}
+	for i := 0; i < colon; i++ {
+		if line[i] <= 32 || line[i] >= 127 {
+			return false
+		}
+	}
+	return true
+}
+
+func isMboxBlankLine(line string) bool {
+	return strings.TrimSpace(mboxLineText(line)) == ""
+}
+
+func mboxLineText(line string) string {
+	line = strings.TrimSuffix(line, "\n")
+	return strings.TrimSuffix(line, "\r")
+}
+
+func unquoteMboxrd(data []byte) []byte {
+	lines := strings.SplitAfter(string(data), "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(line, ">From ") {
+			lines[i] = line[1:]
+		}
+	}
+	return []byte(strings.Join(lines, ""))
 }
 
 func extractSubjectAndFrom(data []byte) (string, string) {
@@ -448,7 +616,15 @@ func extractSubjectAndFrom(data []byte) (string, string) {
 	if err != nil {
 		return "", ""
 	}
-	return msg.Header.Get("Subject"), msg.Header.Get("From")
+	subject := msg.Header.Get("Subject")
+	if decoded, err := new(mime.WordDecoder).DecodeHeader(subject); err == nil {
+		subject = decoded
+	}
+	return stripHeaderLineBreaks(subject), stripHeaderLineBreaks(msg.Header.Get("From"))
+}
+
+func stripHeaderLineBreaks(value string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(value, "\r", ""), "\n", "")
 }
 
 func generateTrainingReport(trainClass, user, recipient string, results []trainingReportItem) []byte {
@@ -485,9 +661,11 @@ func generateTrainingReport(trainClass, user, recipient string, results []traini
 
 	for i, item := range results {
 		fmt.Fprintf(&buf, "--- Message #%d ---\r\n", i+1)
-		if item.subject != "" {
-			fmt.Fprintf(&buf, "Subject: %s\r\n", item.subject)
+		subject := item.subject
+		if subject == "" {
+			subject = "(no subject)"
 		}
+		fmt.Fprintf(&buf, "Subject: %s\r\n", stripHeaderLineBreaks(subject))
 		if item.from != "" {
 			fmt.Fprintf(&buf, "From: %s\r\n", item.from)
 		}
