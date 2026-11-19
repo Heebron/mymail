@@ -838,7 +838,7 @@ func TestSMTPDeliveryReachesResolvedInbox(t *testing.T) {
 		`to=[` + testAddress + `]`,
 		`subject="delivery test"`,
 		`msg="SMTP message processed"`,
-		`decision=accept`,
+		`decision=Accept`,
 		`msg="SMTP local delivery completed"`,
 		`msg="SMTP delivery completed"`,
 	} {

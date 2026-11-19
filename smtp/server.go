@@ -26,6 +26,7 @@ import (
 	"mymail/plugins"
 )
 
+// maxMessageBytes is the maximum size of a single SMTP DATA payload: 50 MiB.
 const maxMessageBytes = 50 << 20
 
 // Resolver maps a local recipient address to a mailbox name.
@@ -107,9 +108,13 @@ type Server struct {
 	// temporarily unavailable. Unauthenticated RCPT commands are deferred while
 	// it returns true.
 	RecipientsUnavailable func() bool
-	activeMu              sync.Mutex
-	active                map[net.Conn]struct{}
-	activeWG              sync.WaitGroup
+	// activeMu guards active and activeWG.
+	activeMu sync.Mutex
+	// active is the set of live connections.
+	active map[net.Conn]struct{}
+	// activeWG is waited on during shutdown so handlers finish before the
+	// server returns.
+	activeWG sync.WaitGroup
 }
 
 // ListenAndServe listens until ctx is canceled or the listener fails. Active
@@ -175,6 +180,8 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	}
 }
 
+// trackConnection registers conn as active so shutdown can close it and wait
+// for its handler to finish.
 func (s *Server) trackConnection(conn net.Conn) {
 	s.activeMu.Lock()
 	defer s.activeMu.Unlock()
@@ -185,6 +192,7 @@ func (s *Server) trackConnection(conn net.Conn) {
 	s.activeWG.Add(1)
 }
 
+// untrackConnection removes conn from the active connection set.
 func (s *Server) untrackConnection(conn net.Conn) {
 	s.activeMu.Lock()
 	delete(s.active, conn)
@@ -192,6 +200,8 @@ func (s *Server) untrackConnection(conn net.Conn) {
 	s.activeWG.Done()
 }
 
+// closeActiveConnections closes every active connection and returns the
+// number of connections closed.
 func (s *Server) closeActiveConnections() int {
 	s.activeMu.Lock()
 	connections := make([]net.Conn, 0, len(s.active))
@@ -205,6 +215,7 @@ func (s *Server) closeActiveConnections() int {
 	return len(connections)
 }
 
+// logger returns the server's logger, falling back to the default logger.
 func (s *Server) logger() *slog.Logger {
 	if s.Logger != nil {
 		return s.Logger
@@ -212,6 +223,8 @@ func (s *Server) logger() *slog.Logger {
 	return slog.Default()
 }
 
+// startTLSConfig returns the STARTTLS configuration, or nil when TLS is not
+// currently available.
 func (s *Server) startTLSConfig() *tls.Config {
 	if s.TLSAvailable != nil && !s.TLSAvailable() {
 		return nil
@@ -219,6 +232,8 @@ func (s *Server) startTLSConfig() *tls.Config {
 	return s.StartTLSConfig
 }
 
+// messageSubject returns the message's decoded Subject header, or an empty
+// string when the message has no parseable Subject.
 func messageSubject(data []byte) string {
 	message, err := mail.ReadMessage(bytes.NewReader(data))
 	if err != nil {
@@ -245,15 +260,28 @@ func MessageID(data []byte) string {
 	return strings.TrimSpace(message.Header.Get("Message-ID"))
 }
 
+// transaction holds the state of the in-progress SMTP conversation on a
+// connection: the envelope sender, the accepted recipients, and how each
+// accepted recipient is routed.
 type transaction struct {
-	started         bool
-	from            string
-	recipients      []string
-	mailboxes       []string
+	// started reports whether MAIL FROM has been received.
+	started bool
+	// from is the envelope sender.
+	from string
+	// recipients is every accepted RCPT TO address.
+	recipients []string
+	// mailboxes holds the mailbox for each locally delivered recipient, in
+	// the same order as localRecipients.
+	mailboxes []string
+	// localRecipients holds the RCPT TO addresses delivered locally, in the
+	// same order as mailboxes.
 	localRecipients []string
-	forward         []string
+	// forward holds the recipients that must be relayed to a remote server.
+	forward []string
 }
 
+// pluginMessage builds the processor message for the transaction's first
+// local recipient.
 func (s *Server) pluginMessage(tx transaction, data []byte, remoteAddr string) *plugins.Message {
 	mailbox := ""
 	if len(tx.mailboxes) > 0 {
@@ -266,6 +294,9 @@ func (s *Server) pluginMessage(tx transaction, data []byte, remoteAddr string) *
 	return s.pluginMessageForMailbox(tx, data, remoteAddr, mailbox, recipient)
 }
 
+// pluginMessageForMailbox builds the processor message for one local
+// recipient. The message data and recipient list are copied so processors can
+// modify them without affecting other recipients.
 func (s *Server) pluginMessageForMailbox(tx transaction, data []byte, remoteAddr, mailbox, recipient string) *plugins.Message {
 	message := &plugins.Message{
 		Data:       append([]byte(nil), data...),
@@ -283,11 +314,17 @@ func (s *Server) pluginMessageForMailbox(tx transaction, data []byte, remoteAddr
 	return message
 }
 
+// localDelivery pairs a processed message with the mailbox it is stored in.
 type localDelivery struct {
+	// mailbox is the local mailbox for the message.
 	mailbox string
+	// message is the processor output to store.
 	message *plugins.Message
 }
 
+// processLocalRecipients runs the processor chain once per local recipient.
+// Accepts and discards continue to the next recipient, but a reject or
+// temporary failure fails the whole message and is returned.
 func (s *Server) processLocalRecipients(ctx context.Context, tx transaction, data []byte, remoteAddr string) ([]localDelivery, plugins.Result) {
 	deliveries := make([]localDelivery, 0, len(tx.mailboxes))
 	for index, mailbox := range tx.mailboxes {
@@ -318,6 +355,9 @@ func (s *Server) processLocalRecipients(ctx context.Context, tx transaction, dat
 	return deliveries, plugins.Result{Decision: plugins.Accept}
 }
 
+// handle serves the SMTP conversation for one connection: it greets the
+// peer, then dispatches EHLO, HELO, STARTTLS, AUTH, MAIL, RCPT, DATA, RSET,
+// NOOP, and QUIT until the connection ends.
 func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 	logger := s.logger()
@@ -546,6 +586,8 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	}
 }
 
+// deliver stores a single message in every one of the transaction's local
+// mailboxes and relays any remaining recipients.
 func (s *Server) deliver(ctx context.Context, tx transaction, message *plugins.Message) error {
 	deliveries := make([]localDelivery, 0, len(tx.mailboxes))
 	for _, mailbox := range tx.mailboxes {
@@ -554,6 +596,9 @@ func (s *Server) deliver(ctx context.Context, tx transaction, message *plugins.M
 	return s.deliverProcessed(ctx, tx, deliveries, message.Data)
 }
 
+// deliverProcessed stores the accepted local deliveries and relays the
+// forwarded recipients, using the split forwarder when configured and direct
+// MX relay otherwise.
 func (s *Server) deliverProcessed(ctx context.Context, tx transaction, deliveries []localDelivery, forwardData []byte) error {
 	s.warnIfForwardingSenderIsExternal(tx, forwardData)
 	for _, delivery := range deliveries {
@@ -580,6 +625,9 @@ func (s *Server) deliverProcessed(ctx context.Context, tx transaction, deliverie
 	return nil
 }
 
+// warnIfForwardingSenderIsExternal logs a warning when a message with a
+// non-local sender is being forwarded, since recipient SPF and DMARC checks
+// are likely to fail.
 func (s *Server) warnIfForwardingSenderIsExternal(tx transaction, data []byte) {
 	if len(tx.forward) == 0 || s.LocalDomain == nil || tx.from == "" {
 		return
@@ -673,6 +721,8 @@ func (s *Server) Submit(ctx context.Context, from, recipient string, data []byte
 	return s.deliverProcessed(ctx, tx, nil, data)
 }
 
+// forward signs the message with DKIM when configured and relays it to the
+// recipient's MX hosts.
 func (s *Server) forward(ctx context.Context, from, recipient string, data []byte) error {
 	return s.relayMX(ctx, from, recipient, s.SignDKIM(from, recipient, data))
 }
@@ -693,6 +743,10 @@ func (s *Server) SignDKIM(from, recipient string, data []byte) []byte {
 	return signed
 }
 
+// relayMX relays a message to an external recipient by connecting to the
+// recipient domain's MX hosts in priority order. Each attempt uses STARTTLS
+// when the server offers it, and a permanent (5xx) response stops the
+// fallback to the next MX host.
 func (s *Server) relayMX(ctx context.Context, from, recipient string, data []byte) error {
 	domain, ok := recipientDomain(recipient)
 	if !ok {
@@ -756,6 +810,8 @@ func (s *Server) relayMX(ctx context.Context, from, recipient string, data []byt
 	return fmt.Errorf("forward message to %s: %w", recipient, lastErr)
 }
 
+// dialSMTP opens a connection to an MX host using the configured dialer, or
+// a dialer with a 30-second timeout when none is configured.
 func (s *Server) dialSMTP(ctx context.Context, address string) (net.Conn, error) {
 	if s.DialSMTP != nil {
 		return s.DialSMTP(ctx, address)
@@ -767,15 +823,23 @@ func (s *Server) dialSMTP(ctx context.Context, address string) (net.Conn, error)
 	return (&net.Dialer{Timeout: 30 * time.Second}).DialContext(ctx, network, address)
 }
 
+// smtpResponseError reports an unexpected SMTP response code and its text.
 type smtpResponseError struct {
+	// Code is the three-digit SMTP status code.
 	Code int
+	// Text is the response text with the status codes removed.
 	Text string
 }
 
 func (e smtpResponseError) Error() string { return fmt.Sprintf("SMTP %d %s", e.Code, e.Text) }
 
+// errSMTPStartTLSHandshake identifies a failed relay STARTTLS handshake, which
+// relayMX treats as a reason to retry the MX host in plaintext.
 var errSMTPStartTLSHandshake = errors.New("SMTP STARTTLS handshake failed")
 
+// relaySMTP sends a message over an open SMTP connection and returns the
+// final acceptance response, whether TLS was used, and whether the TLS
+// certificate verified successfully.
 func relaySMTP(connection net.Conn, hostname, mxHost, from, recipient string, data []byte, allowSTARTTLS bool, logger *slog.Logger) (string, bool, bool, error) {
 	reader := bufio.NewReaderSize(connection, 16*1024)
 	writer := bufio.NewWriterSize(connection, 16*1024)
@@ -839,6 +903,9 @@ func relaySMTP(connection net.Conn, hostname, mxHost, from, recipient string, da
 	return "250 " + strings.TrimSpace(response), tlsUsed, tlsVerified, nil
 }
 
+// sendSMTPHello greets the server with EHLO and returns its advertised
+// capabilities, falling back to HELO when the server rejects EHLO with a
+// permanent error.
 func sendSMTPHello(reader *bufio.Reader, writer *bufio.Writer, hostname string) ([]string, error) {
 	lines, err := sendSMTPCommandLines(reader, writer, 250, "EHLO %s", hostname)
 	if err == nil {
@@ -854,6 +921,8 @@ func sendSMTPHello(reader *bufio.Reader, writer *bufio.Writer, hostname string) 
 	return nil, nil
 }
 
+// hasSMTPCapability reports whether an EHLO response advertises the
+// capability.
 func hasSMTPCapability(lines []string, capability string) bool {
 	for _, line := range lines {
 		if len(line) < 4 {
@@ -867,6 +936,9 @@ func hasSMTPCapability(lines []string, capability string) bool {
 	return false
 }
 
+// verifySMTPServerCertificate checks the server's leaf certificate against
+// the expected MX hostname, treating the remaining peer certificates as
+// intermediates.
 func verifySMTPServerCertificate(state tls.ConnectionState, serverName string) error {
 	if len(state.PeerCertificates) == 0 {
 		return errors.New("SMTP relay did not present a certificate")
@@ -883,6 +955,8 @@ func verifySMTPServerCertificate(state tls.ConnectionState, serverName string) e
 	return err
 }
 
+// sendSMTPCommand writes the formatted command, flushes it, and waits for
+// the expected response code.
 func sendSMTPCommand(reader *bufio.Reader, writer *bufio.Writer, expected int, format string, args ...any) error {
 	if _, err := fmt.Fprintf(writer, format+"\r\n", args...); err != nil {
 		return err
@@ -894,6 +968,8 @@ func sendSMTPCommand(reader *bufio.Reader, writer *bufio.Writer, expected int, f
 	return err
 }
 
+// sendSMTPCommandLines writes the formatted command, flushes it, and returns
+// every line of the response for the expected code.
 func sendSMTPCommandLines(reader *bufio.Reader, writer *bufio.Writer, expected int, format string, args ...any) ([]string, error) {
 	if _, err := fmt.Fprintf(writer, format+"\r\n", args...); err != nil {
 		return nil, err
@@ -904,6 +980,8 @@ func sendSMTPCommandLines(reader *bufio.Reader, writer *bufio.Writer, expected i
 	return readSMTPResponseLines(reader, expected)
 }
 
+// readSMTPResponse reads a complete multi-line SMTP response and returns its
+// text with the status codes removed.
 func readSMTPResponse(reader *bufio.Reader, expected int) (string, error) {
 	lines, err := readSMTPResponseLines(reader, expected)
 	if err != nil {
@@ -918,6 +996,8 @@ func readSMTPResponse(reader *bufio.Reader, expected int) (string, error) {
 	return strings.Join(parts, " "), nil
 }
 
+// readSMTPResponseLines reads a complete SMTP response, which may span
+// multiple continuation lines, and validates its status code.
 func readSMTPResponseLines(reader *bufio.Reader, expected int) ([]string, error) {
 	var text strings.Builder
 	var lines []string
@@ -950,6 +1030,8 @@ func readSMTPResponseLines(reader *bufio.Reader, expected int) ([]string, error)
 	}
 }
 
+// writeSMTPData writes the message to the wire, normalizing line endings,
+// applying dot stuffing, and terminating the data with a lone dot.
 func writeSMTPData(writer *bufio.Writer, data []byte) error {
 	normalized := bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 	normalized = bytes.ReplaceAll(normalized, []byte("\r"), []byte("\n"))
@@ -977,6 +1059,8 @@ func writeSMTPData(writer *bufio.Writer, data []byte) error {
 	return err
 }
 
+// recipientDomain extracts the lowercased domain from an SMTP address,
+// stripping any trailing dot.
 func recipientDomain(address string) (string, bool) {
 	address = strings.TrimSpace(address)
 	separator := strings.LastIndexByte(address, '@')
@@ -990,6 +1074,11 @@ func recipientDomain(address string) (string, bool) {
 	return domain, true
 }
 
+// authenticate runs the AUTH exchange, supporting the PLAIN and LOGIN
+// mechanisms with per-connection throttling. It returns a non-nil error only
+// when the connection itself has failed and should be closed; failed
+// attempts are reported to the peer with an SMTP response and the
+// conversation continues.
 func (s *Server) authenticate(ctx context.Context, argument string, reader *bufio.Reader, write func(string, ...any) error, authenticated *bool, remoteAddr string, authConnection *auth.Connection) error {
 	mechanism, initial, _ := strings.Cut(argument, " ")
 	mechanism = strings.ToUpper(mechanism)
@@ -1101,6 +1190,8 @@ func (s *Server) authenticate(ctx context.Context, argument string, reader *bufi
 	return write("235 2.7.0 authentication successful")
 }
 
+// remoteAddress returns the connection's peer address for logging, or
+// "unknown" when it is not available.
 func remoteAddress(conn net.Conn) string {
 	if conn == nil || conn.RemoteAddr() == nil {
 		return "unknown"
@@ -1108,6 +1199,7 @@ func remoteAddress(conn net.Conn) string {
 	return conn.RemoteAddr().String()
 }
 
+// smtpLogArgument redacts command arguments that may contain credentials.
 func smtpLogArgument(command, argument string) string {
 	if command == "AUTH" {
 		mechanism, _, _ := strings.Cut(argument, " ")
@@ -1119,6 +1211,8 @@ func smtpLogArgument(command, argument string) string {
 	return argument
 }
 
+// parseSMTPPath extracts the address from a path such as
+// "FROM:<sender@example.test>", validating the given prefix.
 func parseSMTPPath(argument, prefix string) (string, bool) {
 	if len(argument) < len(prefix) || !strings.EqualFold(argument[:len(prefix)], prefix) {
 		return "", false
@@ -1134,6 +1228,8 @@ func parseSMTPPath(argument, prefix string) (string, bool) {
 	return strings.TrimSpace(path[1:closing]), true
 }
 
+// readData reads the DATA payload up to the terminating dot, undoing dot
+// stuffing and enforcing the maximum message size.
 func readData(reader *bufio.Reader) ([]byte, error) {
 	data := make([]byte, 0, 4096)
 	for {
@@ -1155,6 +1251,8 @@ func readData(reader *bufio.Reader) ([]byte, error) {
 	}
 }
 
+// cleanReason flattens whitespace in a processor reason for logging, returning
+// the fallback when the reason is empty.
 func cleanReason(reason, fallback string) string {
 	reason = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(reason, "\r", " "), "\n", " "))
 	if reason == "" {
