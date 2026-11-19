@@ -1,4 +1,6 @@
 // Package plugins defines the receiving-side SMTP processor extension point.
+//
+//gp:build plugins
 package plugins
 
 import (
@@ -10,6 +12,8 @@ import (
 )
 
 // Decision is the action a processor requests for a message.
+//
+//go:generate stringer -type=Decision
 type Decision uint8
 
 const (
@@ -22,22 +26,6 @@ const (
 	// Discard accepts the message without delivering it.
 	Discard
 )
-
-// String returns the name used in structured logs.
-func (d Decision) String() string {
-	switch d {
-	case Accept:
-		return "accept"
-	case Reject:
-		return "reject"
-	case TemporaryFailure:
-		return "temporary_failure"
-	case Discard:
-		return "discard"
-	default:
-		return "unknown"
-	}
-}
 
 // Message is the message and delivery context passed to processors.
 type Message struct {

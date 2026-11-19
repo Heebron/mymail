@@ -16,7 +16,7 @@ BINARIES := mymail mymail-send mymail-password mymail-dkim
 UPX_FLAGS ?= --best --lzma
 GO_SOURCES := $(shell find . -path ./$(DIST_DIR) -prune -o -name '*.go' -print)
 
-.PHONY: all build image push spamd-image spamd-push compress windows mac raspberry-pi risc-v test vet fmt clean
+.PHONY: all build generate image push spamd-image spamd-push compress windows mac raspberry-pi risc-v test vet fmt clean
 
 all: build
 
@@ -85,6 +85,9 @@ compress: build
 
 test:
 	MYMAIL_TEST_SENDER="$(MYMAIL_TEST_SENDER)" MYMAIL_TEST_USERNAME="$(MYMAIL_TEST_USERNAME)" MYMAIL_TEST_ADDRESS="$(MYMAIL_TEST_ADDRESS)" GOWORK=off $(GO) test -race ./...
+
+generate:
+	GOWORK=off $(GO) generate ./...
 
 vet:
 	GOWORK=off $(GO) vet ./...

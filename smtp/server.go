@@ -303,7 +303,7 @@ func (s *Server) processLocalRecipients(ctx context.Context, tx transaction, dat
 		if result.Err != nil {
 			s.logger().Warn("SMTP plugin failed", "mailbox", mailbox, "error", result.Err)
 		}
-		s.logger().Info("SMTP message processed", "mailbox", mailbox, "decision", decisionName(result.Decision), "reason", cleanReason(result.Reason, ""))
+		s.logger().Info("SMTP message processed", "mailbox", mailbox, "decision", result.Decision, "reason", cleanReason(result.Reason, ""))
 		switch result.Decision {
 		case plugins.Accept:
 			deliveries = append(deliveries, localDelivery{mailbox: mailbox, message: message})
@@ -1117,21 +1117,6 @@ func smtpLogArgument(command, argument string) string {
 		return mechanism + " [REDACTED]"
 	}
 	return argument
-}
-
-func decisionName(decision plugins.Decision) string {
-	switch decision {
-	case plugins.Accept:
-		return "accept"
-	case plugins.Reject:
-		return "reject"
-	case plugins.TemporaryFailure:
-		return "temporary_failure"
-	case plugins.Discard:
-		return "discard"
-	default:
-		return "unknown"
-	}
 }
 
 func parseSMTPPath(argument, prefix string) (string, bool) {
