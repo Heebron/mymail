@@ -47,6 +47,55 @@ type failingProcessor struct {
 	err error
 }
 
+type smtpTestSession struct {
+	t      *testing.T
+	conn   net.Conn
+	reader *bufio.Reader
+}
+
+func startSMTPTestSession(t *testing.T, server *Server) *smtpTestSession {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	if err := clientConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	go server.handle(context.Background(), serverConn)
+	session := &smtpTestSession{t: t, conn: clientConn, reader: bufio.NewReader(clientConn)}
+	if greeting := session.readLine(); !strings.HasPrefix(greeting, "220 ") {
+		t.Fatalf("SMTP greeting = %q", greeting)
+	}
+	return session
+}
+
+func (s *smtpTestSession) readLine() string {
+	s.t.Helper()
+	line, err := s.reader.ReadString('\n')
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return strings.TrimRight(line, "\r\n")
+}
+
+func (s *smtpTestSession) writeLine(line string) {
+	s.t.Helper()
+	if _, err := io.WriteString(s.conn, line+"\r\n"); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+func (s *smtpTestSession) authenticateAlice() {
+	s.t.Helper()
+	credentials := base64.StdEncoding.EncodeToString([]byte("\x00alice@example.test\x00secret"))
+	s.writeLine("AUTH PLAIN " + credentials)
+	if response := s.readLine(); !strings.HasPrefix(response, "235 ") {
+		s.t.Fatalf("AUTH response = %q, want 235", response)
+	}
+}
+
 func TestDeliverLocalStoresMailAndRejectsUnknownMailbox(t *testing.T) {
 	store, err := maildir.New(t.TempDir())
 	if err != nil {
@@ -102,6 +151,145 @@ func TestRelayBypassesSplitForward(t *testing.T) {
 	}
 	if splitCalls != 0 {
 		t.Fatalf("SplitForward called %d times, want 0", splitCalls)
+	}
+}
+
+func TestSMTPAuthenticatedSenderPolicy(t *testing.T) {
+	server := &Server{
+		Authenticate: func(username, password string) bool {
+			return username == "alice@example.test" && password == "secret"
+		},
+		SenderAllowed: func(_ context.Context, username, address string) (bool, error) {
+			return username == "alice@example.test" && address == "alice@example.test", nil
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	session := startSMTPTestSession(t, server)
+	session.authenticateAlice()
+
+	session.writeLine("MAIL FROM:<bob@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "553 5.7.1 ") {
+		t.Fatalf("unowned MAIL FROM response = %q, want 553", response)
+	}
+	session.writeLine("MAIL FROM:<alice@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("owned MAIL FROM response = %q, want 250", response)
+	}
+	session.writeLine("MAIL FROM:<>")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("null MAIL FROM response = %q, want 250", response)
+	}
+}
+
+func TestSMTPAuthenticatedMessageFromPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		fromHeader string
+		wantCode   string
+	}{
+		{name: "owned", fromHeader: "From: Alice <alice@example.test>", wantCode: "250"},
+		{name: "unowned address", fromHeader: "From: bob@example.test", wantCode: "550"},
+		{name: "unowned second address", fromHeader: "From: alice@example.test, bob@example.test", wantCode: "550"},
+		{name: "malformed address", fromHeader: "From: not an address <", wantCode: "550"},
+		{name: "missing header", wantCode: "550"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store, err := maildir.New(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := &Server{
+				Store: store,
+				Resolve: func(address string) (string, bool) {
+					return "recipient", address == "recipient@example.test"
+				},
+				Authenticate: func(username, password string) bool {
+					return username == "alice@example.test" && password == "secret"
+				},
+				SenderAllowed: func(_ context.Context, username, address string) (bool, error) {
+					return username == "alice@example.test" && strings.EqualFold(address, "alice@example.test"), nil
+				},
+				Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			}
+			session := startSMTPTestSession(t, server)
+			session.authenticateAlice()
+			session.writeLine("MAIL FROM:<alice@example.test>")
+			if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+				t.Fatalf("MAIL response = %q", response)
+			}
+			session.writeLine("RCPT TO:<recipient@example.test>")
+			if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+				t.Fatalf("RCPT response = %q", response)
+			}
+			session.writeLine("DATA")
+			if response := session.readLine(); !strings.HasPrefix(response, "354 ") {
+				t.Fatalf("DATA response = %q", response)
+			}
+			message := "Subject: policy test\r\n"
+			if test.fromHeader != "" {
+				message = test.fromHeader + "\r\n" + message
+			}
+			if _, err := io.WriteString(session.conn, message+"\r\nbody\r\n.\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			if response := session.readLine(); !strings.HasPrefix(response, test.wantCode+" ") {
+				t.Fatalf("DATA completion response = %q, want %s", response, test.wantCode)
+			}
+		})
+	}
+}
+
+func TestSMTPRejectsSecondOrMidTransactionAUTH(t *testing.T) {
+	t.Run("second AUTH", func(t *testing.T) {
+		server := &Server{
+			Authenticate: func(username, password string) bool {
+				return username == "alice@example.test" && password == "secret"
+			},
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		}
+		session := startSMTPTestSession(t, server)
+		session.authenticateAlice()
+		credentials := base64.StdEncoding.EncodeToString([]byte("\x00alice@example.test\x00secret"))
+		session.writeLine("AUTH PLAIN " + credentials)
+		if response := session.readLine(); !strings.HasPrefix(response, "503 ") {
+			t.Fatalf("second AUTH response = %q, want 503", response)
+		}
+	})
+	t.Run("AUTH after MAIL", func(t *testing.T) {
+		server := &Server{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		session := startSMTPTestSession(t, server)
+		session.writeLine("MAIL FROM:<sender@example.test>")
+		if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+			t.Fatalf("MAIL response = %q", response)
+		}
+		session.writeLine("AUTH PLAIN")
+		if response := session.readLine(); !strings.HasPrefix(response, "503 ") {
+			t.Fatalf("AUTH during transaction response = %q, want 503", response)
+		}
+	})
+}
+
+func TestSMTPClosesAfterOverlongCommand(t *testing.T) {
+	server := &Server{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	session := startSMTPTestSession(t, server)
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(session.conn, strings.Repeat("X", maxSMTPLineBytes+1)+"\r\n")
+		writeDone <- err
+	}()
+	if response := session.readLine(); !strings.HasPrefix(response, "500 ") {
+		t.Fatalf("overlong command response = %q, want 500", response)
+	}
+	_ = <-writeDone
+	if _, err := session.reader.ReadString('\n'); err == nil {
+		t.Fatal("connection remained open after an overlong command")
+	}
+}
+
+func TestReadDataStopsAtOversizedUnterminatedLine(t *testing.T) {
+	reader := bufio.NewReaderSize(strings.NewReader(strings.Repeat("x", maxMessageBytes+4)), 4096)
+	if _, err := readData(reader); err == nil {
+		t.Fatal("readData accepted an overlong unterminated line")
 	}
 }
 
@@ -603,6 +791,7 @@ func TestSMTPAuthenticationResponseDelayIsBounded(t *testing.T) {
 			return nil
 		},
 		new(bool),
+		new(string),
 		"192.0.2.40:2525",
 		limiter.NewConnection("192.0.2.40:2525"),
 	)
@@ -693,6 +882,7 @@ func TestSMTPAuthenticateContextErrorReturnsTemporaryFailure(t *testing.T) {
 			return nil
 		},
 		new(bool),
+		new(string),
 		"192.0.2.40:2525",
 		nil,
 	)

@@ -399,6 +399,53 @@ func TestPasswordHashAuthenticatesAndValidationChecks(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsCaseDuplicateUsers(t *testing.T) {
+	cfg := Defaults()
+	cfg.Hostname = "mail.example.test"
+	cfg.TLSCertFile = "tls.crt"
+	cfg.TLSKeyFile = "tls.key"
+	cfg.MaildirRoot = t.TempDir()
+	cfg.Users = map[string]User{
+		"Alice@example.test": {Password: "first", Mailbox: "alice"},
+		"alice@EXAMPLE.test": {Password: "second", Mailbox: "other"},
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "differ only by case") {
+		t.Fatalf("Validate() error = %v, want case-duplicate username error", err)
+	}
+}
+
+func TestSenderAllowedMatchesAuthenticatedMailbox(t *testing.T) {
+	cfg := Config{
+		Hostname: "mail.example.test",
+		Users: map[string]User{
+			"alice@example.test": {Mailbox: "alice", Aliases: []string{"ally@example.test", "ally"}},
+			"bob@example.test":   {Mailbox: "bob", Aliases: []string{"bobby@example.test"}},
+		},
+	}
+	tests := []struct {
+		name    string
+		address string
+		want    bool
+	}{
+		{name: "primary", address: "alice@example.test", want: true},
+		{name: "case variant", address: "ALICE@EXAMPLE.TEST", want: true},
+		{name: "alias", address: "ally@example.test", want: true},
+		{name: "spam alias", address: "spam-ally@example.test", want: true},
+		{name: "local-part alias", address: "ally@mail.example.test", want: true},
+		{name: "other user", address: "bob@example.test"},
+		{name: "other user's alias", address: "bobby@example.test"},
+		{name: "external local-part alias", address: "ally@outside.test"},
+		{name: "unknown", address: "unknown@example.test"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := cfg.SenderAllowed("alice@example.test", test.address); got != test.want {
+				t.Errorf("SenderAllowed(%q) = %t, want %t", test.address, got, test.want)
+			}
+		})
+	}
+}
+
 func TestPasswordHashEnvironmentExpansion(t *testing.T) {
 	hash, err := bcrypt.GenerateFromPassword([]byte("secret"), bcrypt.MinCost)
 	if err != nil {

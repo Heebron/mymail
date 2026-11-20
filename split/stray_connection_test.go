@@ -60,6 +60,7 @@ func TestSplitStrayConnectionsKeepActivePeer(t *testing.T) {
 		func(_ context.Context, username, password string) (bool, error) {
 			return username == "ken@thepratts.us" && password == "secret", nil
 		},
+		nil,
 		func(server *Server) {
 			server.OnDisconnected = func() { disconnected <- struct{}{} }
 			server.OnMailboxList = func(addresses []string) { mailboxLists <- addresses }

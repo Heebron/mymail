@@ -40,6 +40,9 @@
 //	TypeTLSCertificate (0x05) — the local sends the remote its SMTP server certificate and key.
 //	Payload: [4 byte streamID][4 byte certLen][certificate PEM][4 byte keyLen][private key PEM]
 //
+//	TypeSenderCheck (0x06) — the remote asks the local to check sender ownership.
+//	Payload: [4 byte streamID][4 byte usernameLen][username bytes][4 byte addressLen][address bytes]
+//
 //	TypeAck (0x10) — positive acknowledgement for a delivered frame.
 //	Payload: [4 byte streamID]
 //
@@ -76,12 +79,17 @@ const (
 	TypeSubmitMail     byte = 0x03
 	TypeAuth           byte = 0x04
 	TypeTLSCertificate byte = 0x05
+	TypeSenderCheck    byte = 0x06
 	TypeAck            byte = 0x10
 	TypeErr            byte = 0x11
 )
 
 // ErrAuthRejected reports that the local side rejected SMTP credentials.
 var ErrAuthRejected = errors.New("authentication rejected")
+
+// ErrSenderRejected reports that the authenticated user does not own the
+// requested sender address.
+var ErrSenderRejected = errors.New("sender address rejected")
 
 // SendRequest carries a single email that one side of the split link asks the
 // other side to deliver.
@@ -116,6 +124,8 @@ type link struct {
 	submit func(ctx context.Context, req SendRequest) error
 	// authenticate callback for incoming Auth frames (client-side).
 	authenticate func(ctx context.Context, username, password string) (bool, error)
+	// checkSender callback for incoming SenderCheck frames (client-side).
+	checkSender func(ctx context.Context, username, address string) (bool, error)
 
 	// onMailboxList callback for incoming MailboxList frames (server-side).
 	onMailboxList func(addresses []string)
@@ -138,6 +148,7 @@ func newLink(c net.Conn, log *slog.Logger, reader *bufio.Reader, writer *bufio.W
 	deliver func(ctx context.Context, req SendRequest) error,
 	submit func(ctx context.Context, req SendRequest) error,
 	authenticate func(ctx context.Context, username, password string) (bool, error),
+	checkSender func(ctx context.Context, username, address string) (bool, error),
 	onMailboxList func(addresses []string),
 	onTLSCertificate func(certPEM, keyPEM []byte) error,
 ) *link {
@@ -150,6 +161,7 @@ func newLink(c net.Conn, log *slog.Logger, reader *bufio.Reader, writer *bufio.W
 		deliver:          deliver,
 		submit:           submit,
 		authenticate:     authenticate,
+		checkSender:      checkSender,
 		onMailboxList:    onMailboxList,
 		onTLSCertificate: onTLSCertificate,
 		done:             make(chan struct{}),
@@ -220,6 +232,15 @@ func (l *link) readLoop() {
 			}
 			l.log.Info("split Auth received", "stream", streamID, "username", username)
 			go l.handleAuthenticate(streamID, username, password)
+		case TypeSenderCheck:
+			streamID, username, address, err := parseSenderCheckWithStreamID(frameData)
+			if err != nil {
+				l.log.Warn("split malformed SenderCheck", "error", err)
+				go l.writeErr(streamID, "malformed SenderCheck")
+				continue
+			}
+			l.log.Info("split SenderCheck received", "stream", streamID, "username", username)
+			go l.handleSenderCheck(streamID, username, address)
 		case TypeTLSCertificate:
 			streamID, certPEM, keyPEM, err := parseTLSCertificateWithStreamID(frameData)
 			if err != nil {
@@ -316,6 +337,28 @@ func (l *link) handleAuthenticate(streamID uint32, username, password string) {
 	l.writeAck(streamID)
 }
 
+func (l *link) handleSenderCheck(streamID uint32, username, address string) {
+	if l.checkSender == nil {
+		l.writeErr(streamID, "no sender check handler")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	allowed, err := l.checkSender(ctx, username, address)
+	if err != nil {
+		l.log.Warn("split SenderCheck failed", "stream", streamID, "username", username, "error", err)
+		l.writeErr(streamID, err.Error())
+		return
+	}
+	if !allowed {
+		l.log.Info("split SenderCheck rejected", "stream", streamID, "username", username)
+		l.writeErr(streamID, ErrSenderRejected.Error())
+		return
+	}
+	l.log.Info("split SenderCheck accepted", "stream", streamID, "username", username)
+	l.writeAck(streamID)
+}
+
 func (l *link) handleTLSCertificate(streamID uint32, certPEM, keyPEM []byte) {
 	if l.onTLSCertificate == nil {
 		l.writeErr(streamID, "peer does not accept TLS certificates")
@@ -396,6 +439,19 @@ func (l *link) authenticateRequest(ctx context.Context, username, password strin
 	if err != nil {
 		if err.Error() == ErrAuthRejected.Error() {
 			return false, ErrAuthRejected
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func (l *link) senderCheckRequest(ctx context.Context, username, address string) (bool, error) {
+	_, err := l.request(ctx, TypeSenderCheck, "SenderCheck", func(streamID uint32) []byte {
+		return marshalSenderCheckWithStreamID(streamID, username, address)
+	}, nil)
+	if err != nil {
+		if err.Error() == ErrSenderRejected.Error() {
+			return false, ErrSenderRejected
 		}
 		return false, err
 	}
@@ -693,6 +749,17 @@ func (s *Server) Authenticate(ctx context.Context, username, password string) (b
 	return ln.authenticateRequest(ctx, username, password)
 }
 
+// CheckSender asks the local side to verify that username owns address.
+func (s *Server) CheckSender(ctx context.Context, username, address string) (bool, error) {
+	s.activeMu.Lock()
+	ln := s.activeLn
+	s.activeMu.Unlock()
+	if ln == nil {
+		return false, errors.New("no active split connection")
+	}
+	return ln.senderCheckRequest(ctx, username, address)
+}
+
 func (s *Server) handleConn(c net.Conn) {
 	defer func() {
 		_ = c.Close()
@@ -784,7 +851,7 @@ func (s *Server) handleConn(c net.Conn) {
 	s.Logger.Info("split handshake completed", "remote", remote, "version", displayVersion(s.Version))
 
 	// Create the multiplexed link wrapper and start the reader loop.
-	ln := newLink(c, s.Logger, reader, writer, s.Deliver, nil, nil, s.OnMailboxList, s.OnTLSCertificate)
+	ln := newLink(c, s.Logger, reader, writer, s.Deliver, nil, nil, nil, s.OnMailboxList, s.OnTLSCertificate)
 	s.activeMu.Lock()
 	previous := s.active
 	s.active = c
@@ -863,6 +930,8 @@ type Client struct {
 	Submit func(ctx context.Context, req SendRequest) error
 	// Authenticate handles an SMTP authentication request sent by the peer.
 	Authenticate func(ctx context.Context, username, password string) (bool, error)
+	// CheckSender handles a sender ownership request sent by the peer.
+	CheckSender func(ctx context.Context, username, address string) (bool, error)
 
 	// OnConnected is called each time a connection is successfully established
 	// (after the handshake). It runs in the background reconnect goroutine.
@@ -1117,7 +1186,7 @@ func (c *Client) dialAndHandshake(ctx context.Context) (net.Conn, *link, error) 
 	}
 
 	// Create the multiplexed link wrapper and start the reader loop.
-	ln := newLink(conn, c.Logger, reader, writer, c.Deliver, c.Submit, c.Authenticate, nil, nil)
+	ln := newLink(conn, c.Logger, reader, writer, c.Deliver, c.Submit, c.Authenticate, c.CheckSender, nil, nil)
 	ln.start()
 
 	return conn, ln, nil
@@ -1254,6 +1323,37 @@ func parseAuthRequestWithStreamID(data []byte) (uint32, string, string, error) {
 		return streamID, "", "", errors.New("unexpected trailing authentication data")
 	}
 	return streamID, username, password, nil
+}
+
+func marshalSenderCheckWithStreamID(streamID uint32, username, address string) []byte {
+	var buf bytes.Buffer
+	binary.Write(&buf, binary.BigEndian, streamID)
+	writeString(&buf, username)
+	writeString(&buf, address)
+	return buf.Bytes()
+}
+
+func parseSenderCheckWithStreamID(data []byte) (uint32, string, string, error) {
+	r := bytes.NewReader(data)
+	var streamID uint32
+	if err := binary.Read(r, binary.BigEndian, &streamID); err != nil {
+		return 0, "", "", fmt.Errorf("read streamID: %w", err)
+	}
+	username, err := readString(r)
+	if err != nil {
+		return streamID, "", "", fmt.Errorf("read username: %w", err)
+	}
+	address, err := readString(r)
+	if err != nil {
+		return streamID, "", "", fmt.Errorf("read address: %w", err)
+	}
+	if r.Len() != 0 {
+		return streamID, "", "", errors.New("unexpected trailing sender check data")
+	}
+	if username == "" || address == "" {
+		return streamID, "", "", errors.New("username and address must not be empty")
+	}
+	return streamID, username, address, nil
 }
 
 func marshalTLSCertificateWithStreamID(streamID uint32, certPEM, keyPEM []byte) []byte {

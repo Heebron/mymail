@@ -56,7 +56,7 @@ func TestParseHandshake(t *testing.T) {
 func TestSplitHandshakeMatchingVersionsConnect(t *testing.T) {
 	logs := &lockedTestBuffer{}
 	logger := slog.New(slog.NewTextHandler(logs, nil))
-	server, client := startConfiguredTestSplitPair(t, func(context.Context, SendRequest) error { return nil }, nil, nil, nil, func(server *Server) {
+	server, client := startConfiguredTestSplitPair(t, func(context.Context, SendRequest) error { return nil }, nil, nil, nil, nil, func(server *Server) {
 		server.Version = "v2.2.0"
 	}, logger)
 	if client.Version != server.Version {

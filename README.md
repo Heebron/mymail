@@ -64,9 +64,10 @@ this as my IMAP and SMTP production capability.
   during graceful shutdown.
 - Shared SMTP and IMAP authentication throttling defaults to five attempts per
   connection, applies exponential backoff after failures, and tracks failures
-  by source IP and account. Failed-authentication responses are delayed by at
-  most one second by default, and a successful login clears the associated IP
-  and account backoff state.
+  by source IP and account/source pair. IPv6 addresses are grouped by `/64`.
+  Failed-authentication responses are delayed by at most one second by default;
+  a successful login clears only that account/source pair, not source-IP
+  failures for other accounts.
 - Per-user mailbox resolution with bcrypt password hashes and backward-compatible
   cleartext or SHA-256 authentication.
 - YAML configuration with sensible development defaults.
@@ -414,8 +415,9 @@ enables both settings.
 Authentication throttling is enabled by default and is shared by all SMTP and
 IMAP listeners. All limits are configurable in the `auth_throttle` section;
 the defaults allow five attempts per connection, 20 failures per source IP,
-and 10 failures per account within a 15-minute window. Failed attempts begin
-with a one-second backoff that grows exponentially to one minute. For example:
+and 10 failures per account and source IP/network within a 15-minute window.
+IPv6 addresses in the same `/64` share both limits. Failed attempts begin with
+a one-second backoff that grows exponentially to one minute. For example:
 
 ```yaml
 auth_throttle:
@@ -438,8 +440,9 @@ The settings are:
   all SMTP and IMAP connections. When the count reaches this value, failures
   use `backoff_max`; it is not a permanent IP ban.
 - `max_failures_per_account` tracks failed authentications for one normalized
-  account ID across all source IPs and both protocols. When the count reaches
-  this value, failures use `backoff_max`; it is not a permanent account ban.
+  account ID and source IP/network across both protocols. IPv6 sources are
+  grouped by `/64`. When the count reaches this value, failures use
+  `backoff_max`; it is not a permanent account ban or a global account lockout.
 - `backoff_base` is the delay after the first failed authentication. Subsequent
   failures increase the delay exponentially until `backoff_max` is reached.
 - `backoff_max` is the largest delay imposed after a failed authentication and
@@ -452,8 +455,8 @@ The settings are:
   than `backoff_max`.
 - `failure_window` controls how long an IP or account's failure state remains
   active. If no failure occurs during this period, its failure count and
-  backoff state expire. A successful authentication immediately clears the
-  matching IP and account state.
+  backoff state expire. A successful authentication clears only the matching
+  account/source state and never clears source-IP failures for other accounts.
 
 All duration values use Go duration syntax, such as `500ms`, `1s`, `5m`, or
 `1h`. Every numeric limit and duration must be greater than zero. Omitting the
@@ -464,19 +467,20 @@ to the same IP and account state used by IMAP.
 
 For each authentication attempt, the shared limiter first increments the
 connection's attempt counter and checks the source IP and normalized account
-ID for an active backoff. Attempts over `max_attempts_per_connection` are
+ID/source pair for an active backoff. Attempts over `max_attempts_per_connection` are
 rejected. If either the IP or account is in backoff, authentication is rejected
 without checking the password. Otherwise, normal authentication proceeds; a
-failure records state for both the IP and account, while a successful login
-clears both states. Access to the limiter is synchronized across concurrent
-SMTP and IMAP connections.
+failure records state for both the IP and account/source pair, while a
+successful login clears only the matching account/source pair. Access to the
+limiter is synchronized across concurrent SMTP and IMAP connections.
 
 Backoff starts at `backoff_base` and doubles after each failure for the same
 key, up to `backoff_max`. Once either failure threshold is reached, the maximum
 backoff is used. Failure state expires after `failure_window` without another
-failure and is also cleared immediately by a successful authentication. IP
-addresses are normalized by removing their port, and account IDs are trimmed
-and converted to lowercase.
+failure. IP addresses are normalized by removing their port; IPv6 addresses
+are grouped by `/64`. Account IDs are trimmed and converted to lowercase.
+Because account failures are source-scoped, distributed guesses from many
+source networks can avoid the account-specific threshold.
 
 After each failed authentication, SMTP and IMAP wait for the newly calculated
 backoff duration capped at `response_delay_max`, then return the normal failure

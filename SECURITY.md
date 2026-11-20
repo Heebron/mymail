@@ -29,6 +29,15 @@ were not present or proposed patches that did not match the implementation.
   are decoded before constant-time comparison. Unknown-user authentication
   performs a dummy bcrypt comparison. These measures are not a guarantee of
   identical timing for every configured password format or bcrypt cost.
+- **Authenticated SMTP sender ownership:** authenticated `MAIL FROM` addresses
+  and every message `From` address must resolve to the user's mailbox, including
+  configured aliases and local-domain aliases. A null reverse-path is allowed;
+  the message `From` header is still checked. In split mode the remote asks the
+  local side to verify ownership over the authenticated split link.
+- **Session and input limits:** SMTP and IMAP reject a second authentication on
+  an authenticated connection. SMTP command/authentication lines are capped at
+  16 KiB and DATA messages at 50 MiB; IMAP lines are capped at 8 KiB before
+  login and 64 KiB after, and APPEND literals at 50 MiB.
 
 ## Operator actions
 
@@ -86,8 +95,11 @@ were not present or proposed patches that did not match the implementation.
   unsalted and fast, and cleartext configuration values are exposed if the
   configuration file is disclosed; migrate both to bcrypt hashes.
 - IMAP permits plaintext authentication unless `imap_require_starttls` is set.
-- Authenticated SMTP users may choose arbitrary `MAIL FROM` addresses; sender
-  ownership enforcement is not implemented.
+- Per-account authentication failures are scoped to a source IP (IPv6 sources
+  are grouped by `/64`). This prevents one source from locking an account out
+  for every other source, but distributed guesses from many source networks can
+  avoid the account-specific threshold; the per-IP threshold remains shared by
+  all accounts from each source.
 - The example health endpoint binds to `0.0.0.0:8080`; deployments should
   change that if public health checks are not intended.
 - Direct MX delivery has no durable outbound queue or retry store.

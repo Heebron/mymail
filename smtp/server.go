@@ -29,6 +29,10 @@ import (
 // maxMessageBytes is the maximum size of a single SMTP DATA payload: 50 MiB.
 const maxMessageBytes = 50 << 20
 
+const maxSMTPLineBytes = 16 << 10
+
+var errLineTooLong = errors.New("line too long")
+
 // Resolver maps a local recipient address to a mailbox name.
 type Resolver func(address string) (mailbox string, ok bool)
 
@@ -94,6 +98,10 @@ type Server struct {
 	// AuthenticateContext verifies SMTP credentials with the active server context.
 	// When set, it takes precedence over Authenticate.
 	AuthenticateContext func(ctx context.Context, username, password string) (bool, error)
+	// SenderAllowed reports whether an authenticated user may use an address
+	// in MAIL FROM or a message's From header. When nil, sender ownership is not
+	// checked.
+	SenderAllowed func(ctx context.Context, username, address string) (bool, error)
 	// AuthLimiter applies shared authentication throttling when non-nil.
 	AuthLimiter *auth.Limiter
 	// Logger receives structured service logs. The default logger is used when
@@ -382,11 +390,15 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	logger.Info("SMTP connection started", "remote_addr", remoteAddr, "hostname", s.Hostname)
 	var tx transaction
 	authenticated := false
+	authUser := ""
 
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Minute))
-		line, err := reader.ReadString('\n')
+		line, err := readLimitedLine(reader, maxSMTPLineBytes)
 		if err != nil {
+			if errors.Is(err, errLineTooLong) {
+				_ = write("500 5.5.2 command line too long")
+			}
 			if !errors.Is(err, io.EOF) {
 				logger.Debug("SMTP connection ended", "remote_addr", remoteAddr, "error", err)
 			} else {
@@ -453,12 +465,21 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			tlsActive = true
 			tx = transaction{}
 			authenticated = false
+			authUser = ""
 		case "AUTH":
+			if authenticated {
+				_ = write("503 5.5.1 already authenticated")
+				continue
+			}
+			if tx.started {
+				_ = write("503 5.5.1 cannot authenticate during a mail transaction")
+				continue
+			}
 			if (s.RequireSTARTTLS || s.RequireTLSForAuth) && !tlsActive {
 				_ = write("530 5.7.0 Must issue STARTTLS first")
 				continue
 			}
-			if s.authenticate(ctx, argument, reader, write, &authenticated, remoteAddr, authConnection) != nil {
+			if s.authenticate(ctx, argument, reader, write, &authenticated, &authUser, remoteAddr, authConnection) != nil {
 				return
 			}
 		case "MAIL":
@@ -471,6 +492,17 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				logger.Warn("SMTP MAIL rejected", "remote_addr", remoteAddr, "reason", "invalid sender")
 				_ = write("501 5.5.4 invalid sender")
 				continue
+			}
+			if authenticated && s.SenderAllowed != nil && from != "" {
+				allowed, checkErr := s.SenderAllowed(ctx, authUser, from)
+				if checkErr != nil {
+					_ = write("451 4.7.0 sender verification temporarily unavailable")
+					continue
+				}
+				if !allowed {
+					_ = write("553 5.7.1 sender address not owned by authenticated user")
+					continue
+				}
 			}
 			tx = transaction{started: true, from: from}
 			logger.Info("SMTP sender accepted", "remote_addr", remoteAddr, "sender", from)
@@ -536,8 +568,38 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			if readErr != nil {
 				logger.Warn("SMTP DATA rejected", "remote_addr", remoteAddr, "error", readErr)
 				_ = write("552 5.3.4 message too large or malformed")
-				tx = transaction{}
-				continue
+				return
+			}
+			if authenticated && s.SenderAllowed != nil {
+				fromAddresses, parseErr := messageFromAddresses(data)
+				if parseErr != nil {
+					_ = write("550 5.7.1 invalid or missing From header")
+					tx = transaction{}
+					continue
+				}
+				var senderRejected bool
+				var senderCheckErr error
+				for _, address := range fromAddresses {
+					allowed, checkErr := s.SenderAllowed(ctx, authUser, address)
+					if checkErr != nil {
+						senderCheckErr = checkErr
+						break
+					}
+					if !allowed {
+						senderRejected = true
+						break
+					}
+				}
+				if senderCheckErr != nil {
+					_ = write("451 4.7.0 sender verification temporarily unavailable")
+					tx = transaction{}
+					continue
+				}
+				if senderRejected {
+					_ = write("550 5.7.1 From address not owned by authenticated user")
+					tx = transaction{}
+					continue
+				}
 			}
 			logger.Info("SMTP message received", "remote_addr", remoteAddr, "from", tx.from, "to", tx.recipients, "subject", messageSubject(data), "message_id", MessageID(data), "sender", tx.from, "recipients", len(tx.recipients), "bytes", len(data))
 			result := plugins.Result{Decision: plugins.Accept}
@@ -1079,7 +1141,7 @@ func recipientDomain(address string) (string, bool) {
 // when the connection itself has failed and should be closed; failed
 // attempts are reported to the peer with an SMTP response and the
 // conversation continues.
-func (s *Server) authenticate(ctx context.Context, argument string, reader *bufio.Reader, write func(string, ...any) error, authenticated *bool, remoteAddr string, authConnection *auth.Connection) error {
+func (s *Server) authenticate(ctx context.Context, argument string, reader *bufio.Reader, write func(string, ...any) error, authenticated *bool, authUser *string, remoteAddr string, authConnection *auth.Connection) error {
 	mechanism, initial, _ := strings.Cut(argument, " ")
 	mechanism = strings.ToUpper(mechanism)
 	username := ""
@@ -1121,7 +1183,7 @@ func (s *Server) authenticate(ctx context.Context, argument string, reader *bufi
 			if err := write("334 "); err != nil {
 				return err
 			}
-			line, err := reader.ReadString('\n')
+			line, err := readLimitedAuthLine(reader, write)
 			if err != nil {
 				return err
 			}
@@ -1137,7 +1199,7 @@ func (s *Server) authenticate(ctx context.Context, argument string, reader *bufi
 		if err := write("334 VXNlcm5hbWU6"); err != nil {
 			return err
 		}
-		line, err := reader.ReadString('\n')
+		line, err := readLimitedAuthLine(reader, write)
 		if err != nil {
 			return err
 		}
@@ -1149,7 +1211,7 @@ func (s *Server) authenticate(ctx context.Context, argument string, reader *bufi
 		if err := write("334 UGFzc3dvcmQ6"); err != nil {
 			return err
 		}
-		line, err = reader.ReadString('\n')
+		line, err = readLimitedAuthLine(reader, write)
 		if err != nil {
 			return err
 		}
@@ -1186,6 +1248,7 @@ func (s *Server) authenticate(ctx context.Context, argument string, reader *bufi
 		authConnection.Success(username)
 	}
 	*authenticated = true
+	*authUser = username
 	logResult(true, "authentication successful")
 	return write("235 2.7.0 authentication successful")
 }
@@ -1233,7 +1296,8 @@ func parseSMTPPath(argument, prefix string) (string, bool) {
 func readData(reader *bufio.Reader) ([]byte, error) {
 	data := make([]byte, 0, 4096)
 	for {
-		line, err := reader.ReadString('\n')
+		remaining := maxMessageBytes - len(data)
+		line, err := readLimitedLine(reader, remaining+3)
 		if err != nil {
 			return nil, err
 		}
@@ -1249,6 +1313,56 @@ func readData(reader *bufio.Reader) ([]byte, error) {
 			return nil, errors.New("message too large")
 		}
 	}
+}
+
+func readLimitedLine(reader *bufio.Reader, maxBytes int) (string, error) {
+	line := make([]byte, 0, min(maxBytes, 4096))
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		if len(line)+len(fragment) > maxBytes {
+			return "", errLineTooLong
+		}
+		line = append(line, fragment...)
+		if err == nil {
+			return string(line), nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return "", err
+		}
+	}
+}
+
+func readLimitedAuthLine(reader *bufio.Reader, write func(string, ...any) error) (string, error) {
+	line, err := readLimitedLine(reader, maxSMTPLineBytes)
+	if errors.Is(err, errLineTooLong) {
+		_ = write("500 5.5.2 authentication line too long")
+	}
+	return line, err
+}
+
+func messageFromAddresses(data []byte) ([]string, error) {
+	message, err := mail.ReadMessage(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	values := message.Header["From"]
+	if len(values) == 0 {
+		return nil, errors.New("missing From header")
+	}
+	addresses := make([]string, 0, len(values))
+	for _, value := range values {
+		parsed, err := mail.ParseAddressList(value)
+		if err != nil {
+			return nil, err
+		}
+		for _, address := range parsed {
+			addresses = append(addresses, address.Address)
+		}
+	}
+	if len(addresses) == 0 {
+		return nil, errors.New("missing From address")
+	}
+	return addresses, nil
 }
 
 // cleanReason flattens whitespace in a processor reason for logging, returning

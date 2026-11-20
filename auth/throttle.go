@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -12,7 +13,7 @@ import (
 
 var (
 	// ErrBackoff indicates that authentication is temporarily blocked for the
-	// connection's source IP or account.
+	// connection's source IP or account and source network.
 	ErrBackoff = errors.New("authentication temporarily blocked")
 	// ErrConnectionLimit indicates that the connection has used all allowed
 	// authentication attempts.
@@ -26,7 +27,8 @@ type Config struct {
 	MaxAttemptsPerConnection int `yaml:"max_attempts_per_connection"`
 	// MaxFailuresPerIP is the failure threshold tracked for each source IP.
 	MaxFailuresPerIP int `yaml:"max_failures_per_ip"`
-	// MaxFailuresPerAccount is the failure threshold tracked for each account.
+	// MaxFailuresPerAccount is the failure threshold tracked for each account
+	// and source network.
 	MaxFailuresPerAccount int `yaml:"max_failures_per_account"`
 	// BackoffBase is the delay after the first failed authentication.
 	BackoffBase time.Duration `yaml:"backoff_base"`
@@ -55,7 +57,7 @@ func DefaultConfig() Config {
 }
 
 // Limiter tracks authentication failures by connection, source IP, and
-// normalized account name. It is safe for concurrent use.
+// normalized account and source-network pair. It is safe for concurrent use.
 type Limiter struct {
 	config   Config
 	logger   *slog.Logger
@@ -127,6 +129,7 @@ func (c *Connection) Allow(account string) error {
 	}
 	l := c.limiter
 	account = normalizeAccount(account)
+	accountIP := accountIPKey(account, c.ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	c.attempts++
@@ -136,7 +139,7 @@ func (c *Connection) Allow(account string) error {
 	}
 	now := l.now()
 	ipState, ipOK := l.activeState(l.ips, c.ip, now)
-	accountState, accountOK := l.activeState(l.accounts, account, now)
+	accountState, accountOK := l.activeState(l.accounts, accountIP, now)
 	blockedBy := make([]string, 0, 2)
 	if ipOK && now.Before(ipState.blockedUntil) {
 		blockedBy = append(blockedBy, "ip")
@@ -166,16 +169,19 @@ func (c *Connection) Failure(account string) time.Duration {
 	}
 	l := c.limiter
 	account = normalizeAccount(account)
+	accountIP := accountIPKey(account, c.ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
 	ipState := l.recordFailure(l.ips, c.ip, l.config.MaxFailuresPerIP, now)
-	accountState := l.recordFailure(l.accounts, account, l.config.MaxFailuresPerAccount, now)
+	accountState := l.recordFailure(l.accounts, accountIP, l.config.MaxFailuresPerAccount, now)
 	l.log("authentication throttle failure", "remote_addr", c.ip, "account", account, "ip_failures", ipState.failures, "account_failures", accountState.failures, "ip_backoff", ipState.blockedUntil.Sub(now), "account_backoff", accountState.blockedUntil.Sub(now))
 	return l.responseDelay(now, ipState, accountState)
 }
 
-// Success clears failure state for the connection's source IP and account.
+// Success clears failure state for the account and source network. It does not
+// clear source-IP failures, which may have come from attempts against other
+// accounts.
 func (c *Connection) Success(account string) {
 	if c == nil || c.limiter == nil {
 		return
@@ -184,8 +190,7 @@ func (c *Connection) Success(account string) {
 	account = normalizeAccount(account)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.ips, c.ip)
-	delete(l.accounts, account)
+	delete(l.accounts, accountIPKey(account, c.ip))
 	l.log("authentication throttle reset", "remote_addr", c.ip, "account", account, "reason", "successful authentication")
 }
 
@@ -257,7 +262,18 @@ func normalizeAccount(account string) string {
 func normalizeIP(remoteAddr string) string {
 	remoteAddr = strings.TrimSpace(remoteAddr)
 	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
-		return host
+		remoteAddr = host
+	}
+	if address, err := netip.ParseAddr(remoteAddr); err == nil {
+		address = address.WithZone("")
+		if address.Is6() {
+			return netip.PrefixFrom(address, 64).Masked().String()
+		}
+		return address.String()
 	}
 	return remoteAddr
+}
+
+func accountIPKey(account, ip string) string {
+	return account + "\x00" + ip
 }

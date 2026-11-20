@@ -111,7 +111,7 @@ func TestSplitCompressedMailFramesRoundTrip(t *testing.T) {
 		func(_ context.Context, req SendRequest) error {
 			clientReceived <- req
 			return nil
-		}, nil, nil, logger)
+		}, nil, nil, nil, logger)
 
 	message := []byte(strings.Repeat("From: alice@example.test\r\nSubject: repeated text\r\n\r\nA long repeated body line.\r\n", 2048))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

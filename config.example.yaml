@@ -25,7 +25,8 @@ auth_throttle:
   max_attempts_per_connection: 5
   # Failed authentications tracked per source IP within failure_window.
   max_failures_per_ip: 20
-  # Failed authentications tracked per account across all source IPs.
+  # Failed authentications tracked per account and source IP/network. IPv6
+  # addresses in the same /64 share a source network.
   max_failures_per_account: 10
   # Initial delay after a failed authentication; later delays grow
   # exponentially until backoff_max.
@@ -35,7 +36,7 @@ auth_throttle:
   # Maximum time to delay a failed-authentication response. This is separate
   # from backoff_max so failed connections are never held for the full lockout.
   response_delay_max: 1s
-  # Time without a failure before IP and account failure state expires.
+  # Time without a failure before IP and account/network failure state expires.
   failure_window: 15m
 # Values may use environment variables, for example: ${HOME}/mymail
 maildir_root: /mnt/probox/@email
@@ -83,7 +84,9 @@ hostname: mail.example.test
 #       # the resolved mailbox name in the SPAMC User header for each delivery.
 #       timeout: 30s
 #       max_message_size: 10485760
-# Authenticated sessions may forward recipients at other domains to their MX host.
+# Authenticated SMTP senders must use their own configured address or alias in
+# MAIL FROM and the message From header. Authenticated sessions may forward
+# recipients at other domains to their MX host.
 # Note: Any configured user address or alias automatically supports 'spam-' and
 # 'ham-' prefixes for spam/ham training without requiring additional alias entries.
 users:

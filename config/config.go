@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/mail"
 	"os"
 	"strings"
 	"sync"
@@ -343,7 +344,11 @@ func (c *Config) Validate() error {
 	}
 	primaryUsers := make(map[string]string, len(c.Users))
 	for username := range c.Users {
-		primaryUsers[strings.ToLower(strings.TrimSpace(username))] = username
+		key := strings.ToLower(strings.TrimSpace(username))
+		if owner, exists := primaryUsers[key]; exists && owner != username {
+			return fmt.Errorf("usernames %q and %q differ only by case or surrounding whitespace", owner, username)
+		}
+		primaryUsers[key] = username
 	}
 	aliases := make(map[string]string)
 	mailboxOwners := make(map[string]string, len(c.Users))
@@ -528,6 +533,30 @@ func (c *Config) Resolve(username string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// SenderAllowed reports whether address resolves to the same mailbox as the
+// authenticated username. Local-part-only aliases are accepted only on a
+// configured local domain.
+func (c *Config) SenderAllowed(username, address string) bool {
+	userMailbox, ok := c.Resolve(username)
+	if !ok {
+		return false
+	}
+	parsed, err := mail.ParseAddress(strings.TrimSpace(address))
+	if err != nil {
+		return false
+	}
+	address = parsed.Address
+	if mailbox, ok := c.Resolve(address); ok {
+		return mailbox == userMailbox
+	}
+	localPart, domain, ok := strings.Cut(address, "@")
+	if !ok || localPart == "" || !c.IsLocalDomain(domain) {
+		return false
+	}
+	mailbox, ok := c.Resolve(localPart)
+	return ok && mailbox == userMailbox
 }
 
 func (c *Config) resolveDirect(username string) (string, bool) {

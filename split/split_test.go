@@ -67,7 +67,7 @@ func TestSplitLinkIgnoresDuplicateHandshakeFrame(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	local, peer := net.Pipe()
 	defer local.Close()
-	ln := newLink(local, logger, bufio.NewReader(local), bufio.NewWriter(local), nil, nil, nil, nil, nil)
+	ln := newLink(local, logger, bufio.NewReader(local), bufio.NewWriter(local), nil, nil, nil, nil, nil, nil)
 	ln.start()
 
 	peerWriter := bufio.NewWriter(peer)
@@ -98,7 +98,7 @@ func TestSplitLinkIgnoresDuplicateHandshakeFrame(t *testing.T) {
 func TestSplitClientSendsTLSCertificate(t *testing.T) {
 	type receivedCertificate struct{ cert, key []byte }
 	received := make(chan receivedCertificate, 1)
-	_, client := startConfiguredTestSplitPair(t, func(context.Context, SendRequest) error { return nil }, nil, nil, nil, func(server *Server) {
+	_, client := startConfiguredTestSplitPair(t, func(context.Context, SendRequest) error { return nil }, nil, nil, nil, nil, func(server *Server) {
 		server.OnTLSCertificate = func(certPEM, keyPEM []byte) error {
 			received <- receivedCertificate{cert: certPEM, key: keyPEM}
 			return nil
@@ -121,7 +121,7 @@ func TestSplitClientSendsTLSCertificate(t *testing.T) {
 }
 
 func TestSplitClientTLSCertificateRejectionIsReturned(t *testing.T) {
-	_, client := startConfiguredTestSplitPair(t, func(context.Context, SendRequest) error { return nil }, nil, nil, nil, func(server *Server) {
+	_, client := startConfiguredTestSplitPair(t, func(context.Context, SendRequest) error { return nil }, nil, nil, nil, nil, func(server *Server) {
 		server.OnTLSCertificate = func([]byte, []byte) error {
 			return errors.New("certificate rejected for test")
 		}
@@ -205,6 +205,7 @@ func TestSplitAuthenticate(t *testing.T) {
 		func(_ context.Context, username, password string) (bool, error) {
 			return username == "alice@example.test" && password == "secret", nil
 		},
+		nil,
 		logger,
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -216,6 +217,32 @@ func TestSplitAuthenticate(t *testing.T) {
 	}
 	if ok, err := server.Authenticate(ctx, "alice@example.test", "wrong"); ok || !errors.Is(err, ErrAuthRejected) {
 		t.Fatalf("Authenticate(invalid) = %t, %v; want false, ErrAuthRejected", ok, err)
+	}
+}
+
+func TestSplitCheckSender(t *testing.T) {
+	server, _ := startTestSplitPairWithCallbacks(t,
+		func(context.Context, SendRequest) error { return nil },
+		func(context.Context, SendRequest) error { return nil },
+		nil,
+		nil,
+		func(_ context.Context, username, address string) (bool, error) {
+			return username == "alice@example.test" && address == "alice@example.test", nil
+		},
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if allowed, err := server.CheckSender(ctx, "alice@example.test", "alice@example.test"); err != nil || !allowed {
+		t.Fatalf("CheckSender(owned) = %t, %v; want true, nil", allowed, err)
+	}
+	if allowed, err := server.CheckSender(ctx, "alice@example.test", "bob@example.test"); allowed || !errors.Is(err, ErrSenderRejected) {
+		t.Fatalf("CheckSender(unowned) = %t, %v; want false, ErrSenderRejected", allowed, err)
+	}
+}
+
+func TestSplitCheckSenderWithoutConnection(t *testing.T) {
+	if allowed, err := (&Server{}).CheckSender(context.Background(), "alice@example.test", "alice@example.test"); allowed || err == nil {
+		t.Fatalf("CheckSender() without connection = %t, %v; want false and an error", allowed, err)
 	}
 }
 
@@ -235,6 +262,7 @@ func TestSplitSubmitDispatchesAndPropagatesHandlerError(t *testing.T) {
 			requests <- req
 			return handlerErr
 		},
+		nil,
 		nil,
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -261,15 +289,15 @@ func TestSplitSubmitWithoutConnection(t *testing.T) {
 }
 
 func startTestSplitPair(t *testing.T, serverDeliver, clientDeliver func(context.Context, SendRequest) error, loggers ...*slog.Logger) (*Server, *Client) {
-	return startTestSplitPairWithCallbacks(t, serverDeliver, clientDeliver, nil, nil, loggers...)
+	return startTestSplitPairWithCallbacks(t, serverDeliver, clientDeliver, nil, nil, nil, loggers...)
 }
 
-func startTestSplitPairWithCallbacks(t *testing.T, serverDeliver, clientDeliver func(context.Context, SendRequest) error, clientSubmit func(context.Context, SendRequest) error, clientAuthenticate func(context.Context, string, string) (bool, error), loggers ...*slog.Logger) (*Server, *Client) {
+func startTestSplitPairWithCallbacks(t *testing.T, serverDeliver, clientDeliver func(context.Context, SendRequest) error, clientSubmit func(context.Context, SendRequest) error, clientAuthenticate func(context.Context, string, string) (bool, error), clientSenderCheck func(context.Context, string, string) (bool, error), loggers ...*slog.Logger) (*Server, *Client) {
 	t.Helper()
-	return startConfiguredTestSplitPair(t, serverDeliver, clientDeliver, clientSubmit, clientAuthenticate, nil, loggers...)
+	return startConfiguredTestSplitPair(t, serverDeliver, clientDeliver, clientSubmit, clientAuthenticate, clientSenderCheck, nil, loggers...)
 }
 
-func startConfiguredTestSplitPair(t *testing.T, serverDeliver, clientDeliver func(context.Context, SendRequest) error, clientSubmit func(context.Context, SendRequest) error, clientAuthenticate func(context.Context, string, string) (bool, error), configureServer func(*Server), loggers ...*slog.Logger) (*Server, *Client) {
+func startConfiguredTestSplitPair(t *testing.T, serverDeliver, clientDeliver func(context.Context, SendRequest) error, clientSubmit func(context.Context, SendRequest) error, clientAuthenticate func(context.Context, string, string) (bool, error), clientSenderCheck func(context.Context, string, string) (bool, error), configureServer func(*Server), loggers ...*slog.Logger) (*Server, *Client) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -320,6 +348,7 @@ func startConfiguredTestSplitPair(t *testing.T, serverDeliver, clientDeliver fun
 		Deliver:      clientDeliver,
 		Submit:       clientSubmit,
 		Authenticate: clientAuthenticate,
+		CheckSender:  clientSenderCheck,
 		OnConnected: func() {
 			connected <- struct{}{}
 		},
@@ -417,6 +446,7 @@ func TestSplitNewPeerReplacesActivePeer(t *testing.T) {
 		func(_ context.Context, username, _ string) (bool, error) {
 			return username == "old", nil
 		},
+		nil,
 		func(server *Server) {
 			server.OnDisconnected = func() { disconnected <- struct{}{} }
 		},

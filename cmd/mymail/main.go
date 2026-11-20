@@ -447,6 +447,7 @@ func main() {
 	}
 	// --- Split mode: set up the TLS link between local and remote sides. ---
 	var splitClient *split.Client
+	var splitSrv *split.Server
 	if splitEnabled && cfg.IsSplitLocal() {
 		clientTLSConfig := splitTLSConfig.Clone()
 		if cfg.SplitInsecureSkipVerify {
@@ -479,6 +480,21 @@ func main() {
 		}
 		if peerCertificates != nil {
 			srv.TLSAvailable = peerCertificates.Available
+		}
+		if splitEnabled && cfg.IsSplitRemote() {
+			srv.SenderAllowed = func(ctx context.Context, username, address string) (bool, error) {
+				checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				allowed, err := splitSrv.CheckSender(checkCtx, username, address)
+				if errors.Is(err, split.ErrSenderRejected) {
+					return false, nil
+				}
+				return allowed, err
+			}
+		} else {
+			srv.SenderAllowed = func(_ context.Context, username, address string) (bool, error) {
+				return cfg.SenderAllowed(username, address), nil
+			}
 		}
 		// Remote role: resolve uses the dynamic mailbox cache from the local side.
 		if splitEnabled && cfg.IsSplitRemote() {
@@ -538,11 +554,13 @@ func main() {
 		splitClient.Authenticate = func(ctx context.Context, username, password string) (bool, error) {
 			return authenticate(username, password), nil
 		}
+		splitClient.CheckSender = func(_ context.Context, username, address string) (bool, error) {
+			return cfg.SenderAllowed(username, address), nil
+		}
 	}
 
 	// Split server: only created when this instance listens for split connections
 	// (remote role). The local role only connects out, it doesn't listen.
-	var splitSrv *split.Server
 	if splitEnabled && cfg.IsSplitRemote() {
 		// Build the split server Deliver callback.
 		// Remote side: receives mail from local for external SMTP relay.

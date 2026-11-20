@@ -109,12 +109,79 @@ func TestLimiterEnforcesConnectionIPAndAccountLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	otherIP.Failure("alice@example.test")
-	if err := limiter.NewConnection("192.0.2.22:2525").Allow("alice@example.test"); !errors.Is(err, ErrBackoff) {
-		t.Fatalf("account limit error = %v, want backoff", err)
+	if err := limiter.NewConnection("192.0.2.22:2525").Allow("alice@example.test"); err != nil {
+		t.Fatalf("failure from another source blocked account globally: %v", err)
 	}
 
 	if err := connection.Allow("new@example.test"); !errors.Is(err, ErrConnectionLimit) {
 		t.Fatalf("connection limit error = %v, want connection limit", err)
+	}
+}
+
+func TestLimiterSuccessDoesNotResetSourceIPFailures(t *testing.T) {
+	config := Config{
+		MaxAttemptsPerConnection: 5,
+		MaxFailuresPerIP:         2,
+		MaxFailuresPerAccount:    10,
+		BackoffBase:              time.Second,
+		BackoffMax:               time.Second,
+		FailureWindow:            time.Minute,
+	}
+	limiter := NewLimiter(config)
+	now := time.Unix(250, 0)
+	limiter.now = func() time.Time { return now }
+
+	connection := limiter.NewConnection("192.0.2.25:2525")
+	connection.Failure("bob@example.test")
+	now = now.Add(time.Second)
+	connection.Success("alice@example.test")
+	connection.Failure("bob@example.test")
+	if err := limiter.NewConnection("192.0.2.25:1143").Allow("carol@example.test"); !errors.Is(err, ErrBackoff) {
+		t.Fatalf("successful login reset failures against other accounts: %v", err)
+	}
+}
+
+func TestLimiterAccountFailuresAreScopedToSourceIP(t *testing.T) {
+	config := Config{
+		MaxAttemptsPerConnection: 5,
+		MaxFailuresPerIP:         10,
+		MaxFailuresPerAccount:    2,
+		BackoffBase:              time.Millisecond,
+		BackoffMax:               time.Millisecond,
+		FailureWindow:            time.Minute,
+	}
+	limiter := NewLimiter(config)
+	now := time.Unix(275, 0)
+	limiter.now = func() time.Time { return now }
+
+	first := limiter.NewConnection("192.0.2.26:2525")
+	first.Failure("alice@example.test")
+	if err := limiter.NewConnection("192.0.2.27:2525").Allow("alice@example.test"); err != nil {
+		t.Fatalf("one source blocked the account from another IP: %v", err)
+	}
+	now = now.Add(time.Millisecond)
+	first.Failure("alice@example.test")
+	if err := limiter.NewConnection("192.0.2.26:1143").Allow("alice@example.test"); !errors.Is(err, ErrBackoff) {
+		t.Fatalf("account/IP threshold error = %v, want backoff", err)
+	}
+}
+
+func TestLimiterGroupsIPv6SourceAddressesBy64(t *testing.T) {
+	config := Config{
+		MaxAttemptsPerConnection: 5,
+		MaxFailuresPerIP:         1,
+		MaxFailuresPerAccount:    10,
+		BackoffBase:              time.Second,
+		BackoffMax:               time.Second,
+		FailureWindow:            time.Minute,
+	}
+	limiter := NewLimiter(config)
+	limiter.NewConnection("[2001:db8:1:2::1]:2525").Failure("bob@example.test")
+	if err := limiter.NewConnection("[2001:db8:1:2::abcd]:1143").Allow("alice@example.test"); !errors.Is(err, ErrBackoff) {
+		t.Fatalf("IPv6 address in same /64 was not grouped: %v", err)
+	}
+	if err := limiter.NewConnection("[2001:db8:1:3::1]:1143").Allow("alice@example.test"); err != nil {
+		t.Fatalf("IPv6 address in another /64 was blocked: %v", err)
 	}
 }
 
@@ -133,7 +200,7 @@ func TestLimiterLogsMitigationDecisions(t *testing.T) {
 		t.Fatal(err)
 	}
 	connection.Failure("alice@example.test")
-	if err := limiter.NewConnection("192.0.2.31:2525").Allow("alice@example.test"); !errors.Is(err, ErrBackoff) {
+	if err := limiter.NewConnection("192.0.2.30:1143").Allow("alice@example.test"); !errors.Is(err, ErrBackoff) {
 		t.Fatalf("backoff error = %v", err)
 	}
 	now = now.Add(time.Second)

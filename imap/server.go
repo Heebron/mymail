@@ -27,6 +27,14 @@ import (
 	"mymail/maildir"
 )
 
+const (
+	maxUnauthenticatedIMAPLineBytes = 8 << 10
+	maxAuthenticatedIMAPLineBytes   = 64 << 10
+	maxAppendLiteralBytes           = 50 << 20
+)
+
+var errLineTooLong = errors.New("line too long")
+
 // Resolver maps an authenticated username to a mailbox name.
 type Resolver func(username string) (mailbox string, ok bool)
 
@@ -385,8 +393,15 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	var state session
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Minute))
-		line, err := reader.ReadString('\n')
+		maxLineBytes := maxUnauthenticatedIMAPLineBytes
+		if state.authenticated {
+			maxLineBytes = maxAuthenticatedIMAPLineBytes
+		}
+		line, err := readLimitedLine(reader, maxLineBytes)
 		if err != nil {
+			if errors.Is(err, errLineTooLong) {
+				_ = write("* BYE command line too long")
+			}
 			if !errors.Is(err, io.EOF) {
 				s.Logger.Debug("IMAP connection ended", "error", err)
 			}
@@ -404,7 +419,10 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		}
 		tag, command := parts[0], strings.ToUpper(parts[1])
 		args := parts[2:]
-		s.Logger.Info("IMAP action", "remote_addr", remoteAddress(conn), "tag", tag, "command", command, "arguments", imapLogArguments(command, args), "username", state.username, "mailbox", state.mailbox, "authenticated", state.authenticated, "selected", state.selected, "readonly", state.readonly)
+		if s.Logger.Enabled(ctx, slog.LevelDebug) {
+			s.Logger.Debug("IMAP action", "remote_addr", remoteAddress(conn), "tag", tag, "command", command, "arguments", imapLogArguments(command, args), "username", state.username,
+				"mailbox", state.mailbox, "authenticated", state.authenticated, "selected", state.selected, "readonly", state.readonly)
+		}
 		switch command {
 		case "CAPABILITY":
 			if _, err := fmt.Fprintf(writer, "* CAPABILITY %s\r\n%s OK CAPABILITY completed\r\n", s.capabilitiesForTLS(tlsActive), tag); err != nil || writer.Flush() != nil {
@@ -427,6 +445,10 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				return
 			}
 		case "LOGIN":
+			if state.authenticated {
+				_ = write("%s BAD already authenticated", tag)
+				continue
+			}
 			if len(args) != 2 {
 				_ = write("%s BAD LOGIN requires username and password", tag)
 				continue
@@ -443,6 +465,10 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				continue
 			}
 		case "AUTHENTICATE":
+			if state.authenticated {
+				_ = write("%s BAD already authenticated", tag)
+				continue
+			}
 			if len(args) < 1 || len(args) > 2 {
 				_ = write("%s BAD AUTHENTICATE requires a mechanism", tag)
 				continue
@@ -457,6 +483,10 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			}
 			username, password, authErr := readAuthentication(args[0], initial, reader, write)
 			if authErr != nil {
+				if errors.Is(authErr, errLineTooLong) {
+					_ = write("* BYE authentication line too long")
+					return
+				}
 				if errors.Is(authErr, errAuthenticationInvalid) || errors.Is(authErr, errAuthenticationCancelled) {
 					if authConnection != nil {
 						if throttleErr := authConnection.Allow(""); throttleErr != nil {
@@ -502,6 +532,13 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			literalSize, nonSynchronizing, ok := parseLiteral(args[len(args)-1])
 			if !ok {
 				_ = write("%s BAD APPEND requires a literal message", tag)
+				continue
+			}
+			if literalSize > maxAppendLiteralBytes {
+				_ = write("%s NO [TOOBIG] APPEND literal too large", tag)
+				if nonSynchronizing {
+					return
+				}
 				continue
 			}
 			if !nonSynchronizing {
@@ -610,7 +647,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			readResults := make(chan idleRead, 1)
 			readLine := func() {
 				go func() {
-					line, err := reader.ReadString('\n')
+					line, err := readLimitedLine(reader, maxAuthenticatedIMAPLineBytes)
 					readResults <- idleRead{line: line, err: err}
 				}()
 			}
@@ -621,6 +658,9 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				select {
 				case result := <-readResults:
 					if result.err != nil {
+						if errors.Is(result.err, errLineTooLong) {
+							_ = write("* BYE IDLE line too long")
+						}
 						return
 					}
 					if strings.EqualFold(strings.TrimSpace(result.line), "DONE") {
@@ -1128,7 +1168,7 @@ func readAuthentication(mechanism, initial string, reader *bufio.Reader, write f
 }
 
 func readAuthenticationResponse(reader *bufio.Reader) (string, error) {
-	line, err := reader.ReadString('\n')
+	line, err := readLimitedLine(reader, maxUnauthenticatedIMAPLineBytes)
 	if err != nil {
 		return "", err
 	}
@@ -1137,6 +1177,23 @@ func readAuthenticationResponse(reader *bufio.Reader) (string, error) {
 		return "", errAuthenticationCancelled
 	}
 	return line, nil
+}
+
+func readLimitedLine(reader *bufio.Reader, maxBytes int) (string, error) {
+	line := make([]byte, 0, min(maxBytes, 4096))
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		if len(line)+len(fragment) > maxBytes {
+			return "", errLineTooLong
+		}
+		line = append(line, fragment...)
+		if err == nil {
+			return string(line), nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return "", err
+		}
+	}
 }
 
 func (s *Server) requireSelected(state *session, tag string, write func(string, ...any) error) bool {

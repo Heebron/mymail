@@ -29,6 +29,139 @@ func testUsername(t *testing.T) string {
 	return username
 }
 
+type imapTestSession struct {
+	t      *testing.T
+	conn   net.Conn
+	reader *bufio.Reader
+}
+
+func startIMAPTestSession(t *testing.T, server *Server) *imapTestSession {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	if err := clientConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	go server.handle(context.Background(), serverConn)
+	session := &imapTestSession{t: t, conn: clientConn, reader: bufio.NewReader(clientConn)}
+	if greeting := session.readLine(); !strings.HasPrefix(greeting, "* OK") {
+		t.Fatalf("IMAP greeting = %q", greeting)
+	}
+	return session
+}
+
+func (s *imapTestSession) readLine() string {
+	s.t.Helper()
+	line, err := s.reader.ReadString('\n')
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return strings.TrimRight(line, "\r\n")
+}
+
+func (s *imapTestSession) writeLine(line string) {
+	s.t.Helper()
+	if _, err := io.WriteString(s.conn, line+"\r\n"); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+func (s *imapTestSession) login() {
+	s.t.Helper()
+	s.writeLine("a001 LOGIN alice@example.test secret")
+	if response := s.readLine(); !strings.HasPrefix(response, "a001 OK") {
+		s.t.Fatalf("LOGIN response = %q", response)
+	}
+}
+
+func testIMAPSessionServer(t *testing.T) *Server {
+	t.Helper()
+	store, err := maildir.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Server{
+		Hostname: "mail.example.test",
+		Store:    store,
+		Resolve: func(username string) (string, bool) {
+			return "alice", strings.EqualFold(username, "alice@example.test")
+		},
+		Authenticate: func(username, password string) bool {
+			return username == "alice@example.test" && password == "secret"
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+}
+
+func TestIMAPRejectsSecondLoginAndAuthenticate(t *testing.T) {
+	session := startIMAPTestSession(t, testIMAPSessionServer(t))
+	session.login()
+	session.writeLine("a002 LOGIN alice@example.test secret")
+	if response := session.readLine(); !strings.HasPrefix(response, "a002 BAD ") {
+		t.Fatalf("second LOGIN response = %q, want BAD", response)
+	}
+	session.writeLine("a003 AUTHENTICATE PLAIN")
+	if response := session.readLine(); !strings.HasPrefix(response, "a003 BAD ") {
+		t.Fatalf("second AUTHENTICATE response = %q, want BAD without a continuation", response)
+	}
+	session.writeLine("a004 NOOP")
+	if response := session.readLine(); response != "a004 OK NOOP completed" {
+		t.Fatalf("NOOP after rejected reauthentication = %q", response)
+	}
+}
+
+func TestIMAPClosesAfterOverlongUnauthenticatedLine(t *testing.T) {
+	session := startIMAPTestSession(t, testIMAPSessionServer(t))
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(session.conn, strings.Repeat("X", maxUnauthenticatedIMAPLineBytes+1)+"\r\n")
+		writeDone <- err
+	}()
+	if response := session.readLine(); !strings.HasPrefix(response, "* BYE ") {
+		t.Fatalf("overlong command response = %q, want BYE", response)
+	}
+	_ = <-writeDone
+	if _, err := session.reader.ReadString('\n'); err == nil {
+		t.Fatal("connection remained open after an overlong line")
+	}
+}
+
+func TestIMAPRejectsOversizedAppendLiteral(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		nonSynchronizing bool
+	}{
+		{name: "synchronizing"},
+		{name: "non-synchronizing", nonSynchronizing: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := startIMAPTestSession(t, testIMAPSessionServer(t))
+			session.login()
+			suffix := ""
+			if test.nonSynchronizing {
+				suffix = "+"
+			}
+			session.writeLine(fmt.Sprintf("a002 APPEND INBOX {%d%s}", maxAppendLiteralBytes+1, suffix))
+			if response := session.readLine(); !strings.HasPrefix(response, "a002 NO [TOOBIG]") {
+				t.Fatalf("oversized APPEND response = %q, want NO [TOOBIG]", response)
+			}
+			if test.nonSynchronizing {
+				if _, err := session.reader.ReadString('\n'); err == nil {
+					t.Fatal("connection remained open after non-synchronizing oversized literal")
+				}
+				return
+			}
+			session.writeLine("a003 NOOP")
+			if response := session.readLine(); response != "a003 OK NOOP completed" {
+				t.Fatalf("NOOP after rejected synchronizing literal = %q", response)
+			}
+		})
+	}
+}
+
 func TestListenSupportsPlainAndTLS(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -262,7 +395,7 @@ func TestHandleAuthenticatePlain(t *testing.T) {
 		Authenticate: func(username, password string) bool {
 			return username == testUser && password == "changeit"
 		},
-		Logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		Logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	}
 	serverConn, clientConn := net.Pipe()
 	defer clientConn.Close()
