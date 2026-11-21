@@ -372,7 +372,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	remoteAddr := remoteAddress(conn)
 	var authConnection *auth.Connection
 	if s.AuthLimiter != nil {
-		authConnection = s.AuthLimiter.NewConnection(remoteAddr)
+		authConnection = s.AuthLimiter.NewConnection("smtp", remoteAddr)
 	}
 	_, tlsActive := conn.(*tls.Conn)
 	reader := bufio.NewReaderSize(conn, 64*1024)

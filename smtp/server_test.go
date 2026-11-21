@@ -793,7 +793,7 @@ func TestSMTPAuthenticationResponseDelayIsBounded(t *testing.T) {
 		new(bool),
 		new(string),
 		"192.0.2.40:2525",
-		limiter.NewConnection("192.0.2.40:2525"),
+		limiter.NewConnection("smtp", "192.0.2.40:2525"),
 	)
 	if err != nil {
 		t.Fatal(err)

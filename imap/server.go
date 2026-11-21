@@ -373,7 +373,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	tlsActive := isTLSConnection(conn)
 	var authConnection *auth.Connection
 	if s.AuthLimiter != nil {
-		authConnection = s.AuthLimiter.NewConnection(remoteAddress(conn))
+		authConnection = s.AuthLimiter.NewConnection("imap", remoteAddress(conn))
 	}
 	reader := bufio.NewReaderSize(conn, 64*1024)
 	writer := bufio.NewWriterSize(conn, 64*1024)
@@ -403,7 +403,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				_ = write("* BYE command line too long")
 			}
 			if !errors.Is(err, io.EOF) {
-				s.Logger.Debug("IMAP connection ended", "error", err)
+				s.Logger.Debug("IMAP connection ended", "remote_addr", remoteAddress(conn), "error", err)
 			}
 			return
 		}

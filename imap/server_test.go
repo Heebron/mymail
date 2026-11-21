@@ -207,7 +207,7 @@ func TestIMAPAuthenticationResponseDelayIsBounded(t *testing.T) {
 		},
 		"LOGIN",
 		true,
-		limiter.NewConnection("192.0.2.41:1143"),
+		limiter.NewConnection("imap", "192.0.2.41:1143"),
 	)
 	if err != nil {
 		t.Fatal(err)

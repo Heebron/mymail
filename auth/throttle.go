@@ -112,14 +112,20 @@ func NewLimiter(config Config) *Limiter {
 
 // Connection tracks authentication attempts made on one network connection.
 type Connection struct {
-	limiter  *Limiter
-	ip       string
-	attempts int
+	limiter    *Limiter
+	protocol   string
+	remoteAddr string
+	ip         string
+	attempts   int
 }
 
-// NewConnection creates a connection tracker for a remote address.
-func (l *Limiter) NewConnection(remoteAddr string) *Connection {
-	return &Connection{limiter: l, ip: normalizeIP(remoteAddr)}
+// NewConnection creates a connection tracker for a protocol and remote address.
+func (l *Limiter) NewConnection(protocol, remoteAddr string) *Connection {
+	return &Connection{limiter: l, protocol: protocol, remoteAddr: remoteAddr, ip: normalizeIP(remoteAddr)}
+}
+
+func (c *Connection) logFields(account string) []any {
+	return []any{"protocol", c.protocol, "remote_addr", c.remoteAddr, "source_network", c.ip, "account", account}
 }
 
 // Allow reports whether another authentication check may run.
@@ -134,7 +140,7 @@ func (c *Connection) Allow(account string) error {
 	defer l.mu.Unlock()
 	c.attempts++
 	if c.attempts > l.config.MaxAttemptsPerConnection {
-		l.log("authentication throttle decision", "remote_addr", c.ip, "account", account, "decision", "connection_limit", "attempt", c.attempts)
+		l.log("authentication throttle decision", append(c.logFields(account), "decision", "connection_limit", "attempt", c.attempts)...)
 		return ErrConnectionLimit
 	}
 	now := l.now()
@@ -154,10 +160,10 @@ func (c *Connection) Allow(account string) error {
 				retryAfter = remaining
 			}
 		}
-		l.log("authentication throttle decision", "remote_addr", c.ip, "account", account, "decision", "backoff", "blocked_by", blockedBy, "retry_after", retryAfter, "attempt", c.attempts)
+		l.log("authentication throttle decision", append(c.logFields(account), "decision", "backoff", "blocked_by", blockedBy, "retry_after", retryAfter, "attempt", c.attempts)...)
 		return ErrBackoff
 	}
-	l.log("authentication throttle decision", "remote_addr", c.ip, "account", account, "decision", "allow", "attempt", c.attempts)
+	l.log("authentication throttle decision", append(c.logFields(account), "decision", "allow", "attempt", c.attempts)...)
 	return nil
 }
 
@@ -175,7 +181,7 @@ func (c *Connection) Failure(account string) time.Duration {
 	now := l.now()
 	ipState := l.recordFailure(l.ips, c.ip, l.config.MaxFailuresPerIP, now)
 	accountState := l.recordFailure(l.accounts, accountIP, l.config.MaxFailuresPerAccount, now)
-	l.log("authentication throttle failure", "remote_addr", c.ip, "account", account, "ip_failures", ipState.failures, "account_failures", accountState.failures, "ip_backoff", ipState.blockedUntil.Sub(now), "account_backoff", accountState.blockedUntil.Sub(now))
+	l.log("authentication throttle failure", append(c.logFields(account), "ip_failures", ipState.failures, "account_failures", accountState.failures, "ip_backoff", ipState.blockedUntil.Sub(now), "account_backoff", accountState.blockedUntil.Sub(now))...)
 	return l.responseDelay(now, ipState, accountState)
 }
 
@@ -191,7 +197,7 @@ func (c *Connection) Success(account string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.accounts, accountIPKey(account, c.ip))
-	l.log("authentication throttle reset", "remote_addr", c.ip, "account", account, "reason", "successful authentication")
+	l.log("authentication throttle reset", append(c.logFields(account), "reason", "successful authentication")...)
 }
 
 func (l *Limiter) log(message string, args ...any) {
