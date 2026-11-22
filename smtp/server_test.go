@@ -183,15 +183,16 @@ func TestSMTPAuthenticatedSenderPolicy(t *testing.T) {
 
 func TestSMTPAuthenticatedMessageFromPolicy(t *testing.T) {
 	for _, test := range []struct {
-		name       string
-		fromHeader string
-		wantCode   string
+		name         string
+		fromHeader   string
+		senderHeader string
+		wantCode     string
 	}{
 		{name: "owned", fromHeader: "From: Alice <alice@example.test>", wantCode: "250"},
 		{name: "unowned address", fromHeader: "From: bob@example.test", wantCode: "550"},
-		{name: "unowned second address", fromHeader: "From: alice@example.test, bob@example.test", wantCode: "550"},
-		{name: "malformed address", fromHeader: "From: not an address <", wantCode: "550"},
-		{name: "missing header", wantCode: "550"},
+		{name: "unowned second address", fromHeader: "From: alice@example.test, bob@example.test", senderHeader: "Sender: alice@example.test", wantCode: "550"},
+		{name: "malformed address", fromHeader: "From: not an address <", wantCode: "554"},
+		{name: "missing header", wantCode: "554"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store, err := maildir.New(t.TempDir())
@@ -228,6 +229,9 @@ func TestSMTPAuthenticatedMessageFromPolicy(t *testing.T) {
 			message := "Subject: policy test\r\n"
 			if test.fromHeader != "" {
 				message = test.fromHeader + "\r\n" + message
+			}
+			if test.senderHeader != "" {
+				message = strings.Replace(message, "Subject:", test.senderHeader+"\r\nSubject:", 1)
 			}
 			if _, err := io.WriteString(session.conn, message+"\r\nbody\r\n.\r\n"); err != nil {
 				t.Fatal(err)
@@ -327,23 +331,285 @@ func TestDialSMTPRelayNetwork(t *testing.T) {
 	}
 }
 
-func TestSignDKIMReturnsSignedOrOriginalMessage(t *testing.T) {
+func TestSignDKIMReturnsSignedOrError(t *testing.T) {
 	original := []byte("Subject: test\r\n\r\nbody")
 	signed := []byte("DKIM-Signature: test\r\nSubject: test\r\n\r\nbody")
 	server := &Server{
 		DKIMSigner: func([]byte) ([]byte, error) { return signed, nil },
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	if got := server.SignDKIM("sender@example.test", "recipient@remote.test", original); !bytes.Equal(got, signed) {
+	got, err := server.SignDKIM("sender@example.test", []string{"recipient@remote.test"}, original)
+	if err != nil {
+		t.Fatalf("SignDKIM() error = %v", err)
+	}
+	if !bytes.Equal(got, signed) {
 		t.Fatalf("SignDKIM() = %q, want signed message %q", got, signed)
 	}
-	server.DKIMSigner = func([]byte) ([]byte, error) { return nil, fmt.Errorf("signing failed") }
-	if got := server.SignDKIM("sender@example.test", "recipient@remote.test", original); !bytes.Equal(got, original) {
-		t.Fatalf("SignDKIM() after signer error = %q, want original message %q", got, original)
+	signingErr := fmt.Errorf("signing failed")
+	server.DKIMSigner = func([]byte) ([]byte, error) { return nil, signingErr }
+	if got, err := server.SignDKIM("sender@example.test", []string{"recipient@remote.test"}, original); !errors.Is(err, signingErr) || got != nil {
+		t.Fatalf("SignDKIM() after signer error = (%q, %v), want (nil, %v)", got, err, signingErr)
 	}
 	server.DKIMSigner = nil
-	if got := server.SignDKIM("sender@example.test", "recipient@remote.test", original); !bytes.Equal(got, original) {
+	if got, err := server.SignDKIM("sender@example.test", []string{"recipient@remote.test"}, original); err != nil || !bytes.Equal(got, original) {
 		t.Fatalf("SignDKIM() without signer = %q, want original message %q", got, original)
+	}
+}
+
+func TestMessageFromAddressesValidatesOriginatorFields(t *testing.T) {
+	tests := []struct {
+		name      string
+		message   string
+		wantCount int
+		wantErr   bool
+	}{
+		{
+			name:      "single address",
+			message:   "From: alice@example.test\r\n\r\nbody",
+			wantCount: 1,
+		},
+		{
+			name:      "multiple addresses with Sender",
+			message:   "From: Alice <alice@example.test>, Bob <bob@example.test>\r\nSender: owner@example.test\r\n\r\nbody",
+			wantCount: 2,
+		},
+		{
+			name:    "multiple addresses without Sender",
+			message: "From: alice@example.test, bob@example.test\r\n\r\nbody",
+			wantErr: true,
+		},
+		{
+			name:    "multiple From fields",
+			message: "From: alice@example.test\r\nFrom: bob@example.test\r\n\r\nbody",
+			wantErr: true,
+		},
+		{
+			name:    "multiple Sender fields",
+			message: "From: alice@example.test, bob@example.test\r\nSender: owner@example.test\r\nSender: other@example.test\r\n\r\nbody",
+			wantErr: true,
+		},
+		{
+			name:    "multiple Sender addresses",
+			message: "From: alice@example.test, bob@example.test\r\nSender: owner@example.test, other@example.test\r\n\r\nbody",
+			wantErr: true,
+		},
+		{
+			name:    "missing From",
+			message: "Subject: no originator\r\n\r\nbody",
+			wantErr: true,
+		},
+		{
+			name:    "invalid From",
+			message: "From: not-an-address\r\n\r\nbody",
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			addresses, err := messageFromAddresses([]byte(tt.message))
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("messageFromAddresses() error = %v, wantErr %t", err, tt.wantErr)
+			}
+			if err == nil && len(addresses) != tt.wantCount {
+				t.Fatalf("messageFromAddresses() returned %d addresses, want %d: %v", len(addresses), tt.wantCount, addresses)
+			}
+		})
+	}
+}
+
+func TestSMTPDKIMSigningFailureFailsClosed(t *testing.T) {
+	store, err := maildir.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ensure("alice"); err != nil {
+		t.Fatal(err)
+	}
+	mailbox, err := store.MailboxPath("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var relayDialed atomic.Bool
+	server := &Server{
+		Hostname: "mail.example.test",
+		Store:    store,
+		Resolve: func(address string) (string, bool) {
+			return "alice", address == "alice@example.test"
+		},
+		LocalDomain: func(domain string) bool { return domain == "example.test" },
+		Authenticate: func(username, password string) bool {
+			return username == "alice@example.test" && password == "secret"
+		},
+		SenderAllowed: func(context.Context, string, string) (bool, error) { return true, nil },
+		DKIMSigner:    func([]byte) ([]byte, error) { return nil, errors.New("missing signing key") },
+		DialSMTP: func(context.Context, string) (net.Conn, error) {
+			relayDialed.Store(true)
+			return nil, errors.New("relay should not be dialed")
+		},
+		LookupMX: func(context.Context, string) ([]*net.MX, error) {
+			return []*net.MX{{Host: "mx.remote.test", Pref: 10}}, nil
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	session := startSMTPTestSession(t, server)
+	readReply := func() string {
+		t.Helper()
+		line := session.readLine()
+		for len(line) > 3 && line[3] == '-' {
+			line = session.readLine()
+		}
+		return line
+	}
+	session.writeLine("EHLO localhost")
+	if got := readReply(); !strings.HasPrefix(got, "250 ") {
+		t.Fatalf("EHLO response = %q", got)
+	}
+	session.authenticateAlice()
+	session.writeLine("MAIL FROM:<alice@example.test>")
+	if got := readReply(); !strings.HasPrefix(got, "250 ") {
+		t.Fatalf("MAIL response = %q", got)
+	}
+	session.writeLine("RCPT TO:<alice@example.test>")
+	if got := readReply(); !strings.HasPrefix(got, "250 ") {
+		t.Fatalf("local RCPT response = %q", got)
+	}
+	session.writeLine("RCPT TO:<bob@remote.test>")
+	if got := readReply(); !strings.HasPrefix(got, "250 ") {
+		t.Fatalf("remote RCPT response = %q", got)
+	}
+	session.writeLine("DATA")
+	if got := readReply(); !strings.HasPrefix(got, "354 ") {
+		t.Fatalf("DATA response = %q", got)
+	}
+	if _, err := io.WriteString(session.conn, "From: alice@example.test\r\nSubject: fail closed\r\n\r\nbody\r\n.\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := readReply(); got != "451 4.7.0 DKIM signing failed" {
+		t.Fatalf("DATA completion response = %q, want temporary DKIM failure", got)
+	}
+	if relayDialed.Load() {
+		t.Fatal("relay was dialed despite DKIM signing failure")
+	}
+	entries, err := os.ReadDir(filepath.Join(mailbox, "new"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("local mailbox received %d messages after DKIM failure", len(entries))
+	}
+}
+
+func TestSMTPAuthenticatedDataRejectsInvalidOriginator(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		message string
+		want    string
+	}{
+		{
+			name:    "multiple From fields",
+			message: "From: alice@example.test\r\nFrom: other@example.test\r\n\r\nbody\r\n.\r\n",
+			want:    "554 5.6.0 ",
+		},
+		{
+			name:    "multiple addresses without Sender",
+			message: "From: alice@example.test, other@example.test\r\n\r\nbody\r\n.\r\n",
+			want:    "554 5.6.0 ",
+		},
+		{
+			name:    "missing From",
+			message: "Subject: missing originator\r\n\r\nbody\r\n.\r\n",
+			want:    "554 5.6.0 ",
+		},
+		{
+			name:    "multiple addresses with Sender",
+			message: "From: alice@example.test, other@example.test\r\nSender: alice@example.test\r\n\r\nbody\r\n.\r\n",
+			want:    "250 2.0.0 ",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store, err := maildir.New(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Ensure("alice"); err != nil {
+				t.Fatal(err)
+			}
+			server := &Server{
+				Store: store,
+				Resolve: func(address string) (string, bool) {
+					return "alice", address == "alice@example.test"
+				},
+				LocalDomain:  func(string) bool { return true },
+				Authenticate: func(_, _ string) bool { return true },
+				SenderAllowed: func(context.Context, string, string) (bool, error) {
+					return true, nil
+				},
+				Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			}
+			session := startSMTPTestSession(t, server)
+			readReply := func() string {
+				t.Helper()
+				line := session.readLine()
+				for len(line) > 3 && line[3] == '-' {
+					line = session.readLine()
+				}
+				return line
+			}
+			session.writeLine("EHLO localhost")
+			if got := readReply(); !strings.HasPrefix(got, "250 ") {
+				t.Fatalf("EHLO response = %q", got)
+			}
+			session.authenticateAlice()
+			session.writeLine("MAIL FROM:<alice@example.test>")
+			if got := readReply(); !strings.HasPrefix(got, "250 ") {
+				t.Fatalf("MAIL response = %q", got)
+			}
+			session.writeLine("RCPT TO:<alice@example.test>")
+			if got := readReply(); !strings.HasPrefix(got, "250 ") {
+				t.Fatalf("RCPT response = %q", got)
+			}
+			session.writeLine("DATA")
+			if got := readReply(); !strings.HasPrefix(got, "354 ") {
+				t.Fatalf("DATA response = %q", got)
+			}
+			if _, err := io.WriteString(session.conn, tt.message); err != nil {
+				t.Fatal(err)
+			}
+			if got := readReply(); !strings.HasPrefix(got, tt.want) {
+				t.Fatalf("DATA completion response = %q, want prefix %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDeliverProcessedSignsOnceForMultipleForwardRecipients(t *testing.T) {
+	var signCalls atomic.Int32
+	var forwarded []string
+	var forwardedData [][]byte
+	server := &Server{
+		DKIMSigner: func(data []byte) ([]byte, error) {
+			signCalls.Add(1)
+			return append([]byte("DKIM-Signature: signed\r\n"), data...), nil
+		},
+		SplitForward: func(_ context.Context, _, recipient string, data []byte, _ func(context.Context, string, string, []byte) error) error {
+			forwarded = append(forwarded, recipient)
+			forwardedData = append(forwardedData, append([]byte(nil), data...))
+			return nil
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	tx := transaction{from: "alice@example.test", forward: []string{"bob@remote.test", "carol@remote.test"}}
+	if err := server.deliverProcessed(context.Background(), tx, nil, []byte("From: alice@example.test\r\n\r\nbody")); err != nil {
+		t.Fatalf("deliverProcessed: %v", err)
+	}
+	if got := signCalls.Load(); got != 1 {
+		t.Fatalf("DKIM signer called %d times, want once", got)
+	}
+	if len(forwarded) != 2 || forwarded[0] != "bob@remote.test" || forwarded[1] != "carol@remote.test" {
+		t.Fatalf("forwarded recipients = %v, want both recipients", forwarded)
+	}
+	if len(forwardedData) != 2 || !bytes.Equal(forwardedData[0], forwardedData[1]) || !bytes.HasPrefix(forwardedData[0], []byte("DKIM-Signature: signed\r\n")) {
+		t.Fatalf("forwarded data is not the same pre-signed message: %q", forwardedData)
 	}
 }
 
@@ -904,7 +1170,7 @@ func TestServerSubmitForwardsThroughDKIMSplitPath(t *testing.T) {
 			return append([]byte("DKIM-Signature: signed\r\n"), data...), nil
 		},
 		SplitForward: func(_ context.Context, _, _ string, data []byte, _ func(context.Context, string, string, []byte) error) error {
-			forwarded = server.SignDKIM("alice@example.test", "bob@outside.test", data)
+			forwarded = data
 			return nil
 		},
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -1859,7 +2125,7 @@ func TestSMTPImplicitTLSWithSplitForward(t *testing.T) {
 	if response := readLine(); !strings.HasPrefix(response, "354 ") {
 		t.Fatalf("DATA response = %q, want 354", response)
 	}
-	if _, err := io.WriteString(client, "Subject: implicit TLS split submission\r\n\r\nbody\r\n.\r\n"); err != nil {
+	if _, err := io.WriteString(client, "From: alice@example.test\r\nSubject: implicit TLS split submission\r\n\r\nbody\r\n.\r\n"); err != nil {
 		t.Fatal(err)
 	}
 	if response := readLine(); !strings.HasPrefix(response, "250 ") {

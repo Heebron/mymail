@@ -93,7 +93,9 @@ hostname: mail.example.test
 #       max_message_size: 10485760
 # Authenticated SMTP senders must use their own configured address or alias in
 # MAIL FROM and the message From header. Authenticated sessions may forward
-# recipients at other domains to their MX host.
+# recipients at other domains to their MX host. Authenticated submissions must
+# contain exactly one valid From header; multiple From addresses require one
+# valid Sender header.
 # Note: Any configured user address or alias automatically supports 'spam-' and
 # 'ham-' prefixes for spam/ham training without requiring additional alias entries.
 users:

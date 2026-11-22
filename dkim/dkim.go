@@ -51,6 +51,25 @@ type HeaderField struct {
 	Value  string // Unfolded value
 }
 
+func selectSignedHeaders(fields []HeaderField, names []string) []HeaderField {
+	selected := make([]HeaderField, 0, len(names))
+	used := make([]bool, len(fields))
+	for _, name := range names {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			continue
+		}
+		for i := len(fields) - 1; i >= 0; i-- {
+			if !used[i] && fields[i].Key == name {
+				selected = append(selected, fields[i])
+				used[i] = true
+				break
+			}
+		}
+	}
+	return selected
+}
+
 // Signer signs outgoing emails with a DKIM-Signature header.
 type Signer struct {
 	domain     string
@@ -290,7 +309,6 @@ func (s *Signer) Sign(msg []byte) ([]byte, error) {
 
 	// Filter headers to sign.
 	headerFields := ParseHeaders(headers)
-	var signedHeaders []HeaderField
 	var signedHeaderNames []string
 
 	signMap := make(map[string]bool, len(s.headers))
@@ -300,15 +318,14 @@ func (s *Signer) Sign(msg []byte) ([]byte, error) {
 
 	for _, hf := range headerFields {
 		if signMap[hf.Key] {
-			signedHeaders = append(signedHeaders, hf)
 			signedHeaderNames = append(signedHeaderNames, hf.Key)
 		}
 	}
 
 	// From header is mandatory per RFC 6376 Section 5.4.
 	hasFrom := false
-	for _, hf := range signedHeaders {
-		if hf.Key == "from" {
+	for _, name := range signedHeaderNames {
+		if name == "from" {
 			hasFrom = true
 			break
 		}
@@ -320,6 +337,8 @@ func (s *Signer) Sign(msg []byte) ([]byte, error) {
 		return nil, errors.New("message missing required From header for DKIM signing")
 	}
 
+	signedHeaderNames = append(signedHeaderNames, "from")
+	signedHeaders := selectSignedHeaders(headerFields, signedHeaderNames)
 	hTag := strings.Join(signedHeaderNames, ":")
 	tTag := s.now().UTC().Unix()
 
@@ -1245,26 +1264,23 @@ func Verify(msg []byte, pubKey *rsa.PublicKey) error {
 
 	// Canonicalize signed headers according to h= tag.
 	hList := strings.Split(tags["h"], ":")
-	hCount := make(map[string]int)
+	hasFrom := false
 	for _, h := range hList {
-		hCount[strings.ToLower(strings.TrimSpace(h))]++
+		if strings.EqualFold(strings.TrimSpace(h), "from") {
+			hasFrom = true
+			break
+		}
+	}
+	if !hasFrom {
+		return errors.New("DKIM-Signature h= tag does not include required From header")
 	}
 
-	// Match regular headers in order.
+	// Select each named header from the bottom up, as required for repeated
+	// header fields. Names with no remaining instance contribute no data.
+	signedHeaders := selectSignedHeaders(regularHeaders, hList)
 	var canonHeaders bytes.Buffer
-	for _, reqName := range hList {
-		reqName = strings.ToLower(strings.TrimSpace(reqName))
-		found := false
-		for _, hf := range regularHeaders {
-			if hf.Key == reqName {
-				canonHeaders.WriteString(CanonicalizeHeaderRelaxed(hf.RawKey, hf.Value))
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("signed header %q not found in message", reqName)
-		}
+	for _, hf := range signedHeaders {
+		canonHeaders.WriteString(CanonicalizeHeaderRelaxed(hf.RawKey, hf.Value))
 	}
 
 	// Rebuild DKIM-Signature header value with b= empty for signature verification.

@@ -585,7 +585,6 @@ func main() {
 			srv.SplitForward = func(ctx context.Context, from, recipient string, data []byte, fallback func(context.Context, string, string, []byte) error) error {
 				if splitClient.IsConnected() {
 					logger.Info("split forwarding to remote", "sender", from, "recipient", recipient, "message_id", smtp.MessageID(data))
-					data = srv.SignDKIM(from, recipient, data)
 					return splitClient.Send(ctx, split.SendRequest{
 						From:      from,
 						Recipient: recipient,

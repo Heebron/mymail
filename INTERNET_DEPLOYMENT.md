@@ -153,8 +153,8 @@ dkim:
 To sign mail for additional domains with their own keys, add `dkim_domains`.
 MyMail uses the first address in the `From` header, chooses an exact domain
 entry or the nearest parent-domain entry, and falls back to `dkim` when no
-entry matches. With no fallback, unmatched messages are sent unsigned and a
-warning is logged.
+entry matches. With no fallback, an unmatched outbound message is refused with
+a temporary SMTP error and a warning is logged; it is not delivered unsigned.
 
 ```yaml
 dkim_domains:

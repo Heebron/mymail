@@ -32,6 +32,7 @@ const maxMessageBytes = 50 << 20
 const maxSMTPLineBytes = 16 << 10
 
 var errLineTooLong = errors.New("line too long")
+var errDKIMSigning = errors.New("DKIM signing failed")
 
 // Resolver maps a local recipient address to a mailbox name.
 type Resolver func(address string) (mailbox string, ok bool)
@@ -570,24 +571,26 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				_ = write("552 5.3.4 message too large or malformed")
 				return
 			}
-			if authenticated && s.SenderAllowed != nil {
+			if authenticated {
 				fromAddresses, parseErr := messageFromAddresses(data)
 				if parseErr != nil {
-					_ = write("550 5.7.1 invalid or missing From header")
+					_ = write("554 5.6.0 invalid message originator: %s", cleanReason(parseErr.Error(), "invalid From or Sender header"))
 					tx = transaction{}
 					continue
 				}
 				var senderRejected bool
 				var senderCheckErr error
-				for _, address := range fromAddresses {
-					allowed, checkErr := s.SenderAllowed(ctx, authUser, address)
-					if checkErr != nil {
-						senderCheckErr = checkErr
-						break
-					}
-					if !allowed {
-						senderRejected = true
-						break
+				if s.SenderAllowed != nil {
+					for _, address := range fromAddresses {
+						allowed, checkErr := s.SenderAllowed(ctx, authUser, address)
+						if checkErr != nil {
+							senderCheckErr = checkErr
+							break
+						}
+						if !allowed {
+							senderRejected = true
+							break
+						}
 					}
 				}
 				if senderCheckErr != nil {
@@ -620,7 +623,11 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			default:
 				if err := s.deliverProcessed(ctx, tx, deliveries, data); err != nil {
 					logger.Warn("SMTP delivery failed", "remote_addr", remoteAddr, "error", err)
-					_ = write("451 4.3.0 delivery temporarily unavailable")
+					if errors.Is(err, errDKIMSigning) {
+						_ = write("451 4.7.0 DKIM signing failed")
+					} else {
+						_ = write("451 4.3.0 delivery temporarily unavailable")
+					}
 				} else {
 					logger.Info("SMTP delivery completed", "remote_addr", remoteAddr, "local_recipients", len(deliveries), "forwarded_recipients", len(tx.forward), "bytes", len(data))
 					_ = write("250 2.0.0 message accepted for delivery")
@@ -663,6 +670,13 @@ func (s *Server) deliver(ctx context.Context, tx transaction, message *plugins.M
 // MX relay otherwise.
 func (s *Server) deliverProcessed(ctx context.Context, tx transaction, deliveries []localDelivery, forwardData []byte) error {
 	s.warnIfForwardingSenderIsExternal(tx, forwardData)
+	if len(tx.forward) > 0 {
+		signed, err := s.SignDKIM(tx.from, tx.forward, forwardData)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errDKIMSigning, err)
+		}
+		forwardData = signed
+	}
 	for _, delivery := range deliveries {
 		delivered, err := s.Store.DeliverToFolder(delivery.mailbox, delivery.message.Folder, delivery.message.Data)
 		if err != nil {
@@ -673,13 +687,13 @@ func (s *Server) deliverProcessed(ctx context.Context, tx transaction, deliverie
 	for _, recipient := range tx.forward {
 		if s.SplitForward != nil {
 			fallback := func(ctx context.Context, from, recipient string, data []byte) error {
-				return s.forward(ctx, from, recipient, data)
+				return s.relayMX(ctx, from, recipient, data)
 			}
 			if err := s.SplitForward(ctx, tx.from, recipient, forwardData, fallback); err != nil {
 				return err
 			}
 		} else {
-			if err := s.forward(ctx, tx.from, recipient, forwardData); err != nil {
+			if err := s.relayMX(ctx, tx.from, recipient, forwardData); err != nil {
 				return err
 			}
 		}
@@ -783,26 +797,22 @@ func (s *Server) Submit(ctx context.Context, from, recipient string, data []byte
 	return s.deliverProcessed(ctx, tx, nil, data)
 }
 
-// forward signs the message with DKIM when configured and relays it to the
-// recipient's MX hosts.
-func (s *Server) forward(ctx context.Context, from, recipient string, data []byte) error {
-	return s.relayMX(ctx, from, recipient, s.SignDKIM(from, recipient, data))
-}
-
-// SignDKIM adds a DKIM signature when configured. If signing fails, it logs
-// the failure and returns the original message.
-func (s *Server) SignDKIM(from, recipient string, data []byte) []byte {
+// SignDKIM adds a DKIM signature when configured.
+func (s *Server) SignDKIM(from string, recipients []string, data []byte) ([]byte, error) {
 	if s.DKIMSigner == nil {
-		return data
+		return data, nil
 	}
-	domain, _ := recipientDomain(recipient)
+	domain := ""
+	if len(recipients) > 0 {
+		domain, _ = recipientDomain(recipients[0])
+	}
 	signed, err := s.DKIMSigner(data)
 	if err != nil {
-		s.logger().Warn("SMTP DKIM signing failed", "domain", domain, "recipient", recipient, "sender", from, "error", err)
-		return data
+		s.logger().Warn("SMTP DKIM signing failed", "domain", domain, "recipients", recipients, "sender", from, "error", err)
+		return nil, err
 	}
-	s.logger().Info("SMTP DKIM signature added", "domain", domain, "recipient", recipient, "sender", from)
-	return signed
+	s.logger().Info("SMTP DKIM signature added", "domain", domain, "recipients", recipients, "sender", from)
+	return signed, nil
 }
 
 // relayMX relays a message to an external recipient by connecting to the
@@ -1346,23 +1356,32 @@ func messageFromAddresses(data []byte) ([]string, error) {
 		return nil, err
 	}
 	values := message.Header["From"]
-	if len(values) == 0 {
-		return nil, errors.New("missing From header")
+	if len(values) != 1 {
+		return nil, errors.New("message must contain exactly one From header")
 	}
-	addresses := make([]string, 0, len(values))
-	for _, value := range values {
-		parsed, err := mail.ParseAddressList(value)
-		if err != nil {
-			return nil, err
-		}
-		for _, address := range parsed {
-			addresses = append(addresses, address.Address)
-		}
+	addresses, err := mail.ParseAddressList(values[0])
+	if err != nil {
+		return nil, fmt.Errorf("invalid From header: %w", err)
 	}
 	if len(addresses) == 0 {
 		return nil, errors.New("missing From address")
 	}
-	return addresses, nil
+	senderValues := message.Header["Sender"]
+	if len(senderValues) > 1 {
+		return nil, errors.New("message must not contain multiple Sender headers")
+	}
+	if len(senderValues) == 1 {
+		if _, err := mail.ParseAddress(senderValues[0]); err != nil {
+			return nil, fmt.Errorf("invalid Sender header: %w", err)
+		}
+	} else if len(addresses) > 1 {
+		return nil, errors.New("multiple From addresses require a Sender header")
+	}
+	fromAddresses := make([]string, 0, len(addresses))
+	for _, address := range addresses {
+		fromAddresses = append(fromAddresses, address.Address)
+	}
+	return fromAddresses, nil
 }
 
 // cleanReason flattens whitespace in a processor reason for logging, returning

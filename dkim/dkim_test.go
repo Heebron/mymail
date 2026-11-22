@@ -2,8 +2,10 @@ package dkim
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -128,6 +130,23 @@ func TestCanonicalizeHeaderRelaxed(t *testing.T) {
 	}
 }
 
+func TestSelectSignedHeadersBottomUpAndMissing(t *testing.T) {
+	fields := []HeaderField{
+		{RawKey: "Subject", Key: "subject", Value: "first"},
+		{RawKey: "Subject", Key: "subject", Value: "second"},
+		{RawKey: "From", Key: "from", Value: "alice@example.test"},
+	}
+	selected := selectSignedHeaders(fields, []string{"subject", "subject", "from", "to"})
+	if len(selected) != 3 {
+		t.Fatalf("selectSignedHeaders() returned %d fields, want 3: %#v", len(selected), selected)
+	}
+	for i, want := range []string{"second", "first", "alice@example.test"} {
+		if selected[i].Value != want {
+			t.Errorf("selected[%d].Value = %q, want %q", i, selected[i].Value, want)
+		}
+	}
+}
+
 func TestSignAndVerify(t *testing.T) {
 	_, privPEM, pubPEM := generateTestRSAKey(t)
 
@@ -162,6 +181,100 @@ func TestSignAndVerify(t *testing.T) {
 	// Verify the signature.
 	if err := Verify(signed, signer.PublicKey()); err != nil {
 		t.Fatalf("Verify failed: %v", err)
+	}
+}
+
+func TestSignRepeatedHeadersBottomUpAndOversignFrom(t *testing.T) {
+	privKey, privPEM, pubPEM := generateTestRSAKey(t)
+	signer, err := NewSigner("example.com", "default", privPEM, pubPEM)
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	signer.now = func() time.Time { return time.Unix(1700000000, 0) }
+
+	message := []byte("From: alice@example.com\r\n" +
+		"Subject: first subject\r\n" +
+		"Subject: second subject\r\n\r\n" +
+		"body\r\n")
+	signed, err := signer.Sign(message)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	var signatureHeader *HeaderField
+	headerBytes, _ := SplitMessage(signed)
+	signedFields := ParseHeaders(headerBytes)
+	for i := range signedFields {
+		if signedFields[i].Key == "dkim-signature" {
+			signatureHeader = &signedFields[i]
+			break
+		}
+	}
+	if signatureHeader == nil {
+		t.Fatal("signed message has no DKIM-Signature header")
+	}
+	if !strings.Contains(signatureHeader.Value, "h=from:subject:subject:from") {
+		t.Fatalf("h= tag = %q, want repeated headers and an extra from", signatureHeader.Value)
+	}
+	if err := Verify(signed, &privKey.PublicKey); err != nil {
+		t.Fatalf("Verify signed message: %v", err)
+	}
+
+	// Independently rebuild the RFC 6376 signing input: each repeated header
+	// is selected from the bottom up, while the over-signed From is empty.
+	originalHeaderBytes, _ := SplitMessage(message)
+	originalFields := ParseHeaders(originalHeaderBytes)
+	if len(originalFields) != 3 || originalFields[0].Key != "from" || originalFields[1].Value != "first subject" || originalFields[2].Value != "second subject" {
+		t.Fatalf("unexpected source headers: %#v", originalFields)
+	}
+	var signingInput bytes.Buffer
+	for _, field := range []HeaderField{originalFields[0], originalFields[2], originalFields[1]} {
+		signingInput.WriteString(CanonicalizeHeaderRelaxed(field.RawKey, field.Value))
+	}
+	bIndex := strings.LastIndex(signatureHeader.Value, "; b=")
+	if bIndex < 0 {
+		t.Fatalf("DKIM-Signature header has no b= tag: %q", signatureHeader.Value)
+	}
+	dkimHeaderWithoutSignature := signatureHeader.Value[:bIndex+4]
+	signingInput.WriteString(strings.TrimRight(CanonicalizeHeaderRelaxed(signatureHeader.RawKey, dkimHeaderWithoutSignature), "\r\n"))
+	signature, err := base64.StdEncoding.DecodeString(signatureHeader.Value[bIndex+4:])
+	if err != nil {
+		t.Fatalf("decode b= tag: %v", err)
+	}
+	hash := sha256.Sum256(signingInput.Bytes())
+	if err := rsa.VerifyPKCS1v15(&privKey.PublicKey, crypto.SHA256, hash[:], signature); err != nil {
+		t.Fatalf("signature does not match independently rebuilt input: %v", err)
+	}
+
+	for _, insertion := range []struct {
+		name    string
+		message []byte
+	}{
+		{name: "From added at top", message: bytes.Replace(signed, []byte("DKIM-Signature:"), []byte("From: attacker@example.net\r\nDKIM-Signature:"), 1)},
+		{name: "From added at bottom", message: bytes.Replace(signed, []byte("\r\n\r\n"), []byte("\r\nFrom: attacker@example.net\r\n\r\n"), 1)},
+	} {
+		t.Run(insertion.name, func(t *testing.T) {
+			if err := Verify(insertion.message, &privKey.PublicKey); err == nil {
+				t.Fatal("Verify accepted a message with an added From header")
+			}
+		})
+	}
+}
+
+func TestVerifyRequiresFromInSignedHeaders(t *testing.T) {
+	_, privPEM, pubPEM := generateTestRSAKey(t)
+	signer, err := NewSigner("example.com", "default", privPEM, pubPEM)
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	signed, err := signer.Sign([]byte("From: alice@example.com\r\n\r\nbody\r\n"))
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	withoutFrom := bytes.Replace(signed, []byte("h=from:from"), []byte("h=subject"), 1)
+	err = Verify(withoutFrom, signer.PublicKey())
+	if err == nil || !strings.Contains(err.Error(), "required From header") {
+		t.Fatalf("Verify() error = %v, want required From header error", err)
 	}
 }
 
