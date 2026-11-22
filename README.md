@@ -390,8 +390,10 @@ if any address in `Recipients` is listed.
 MyMail includes the `spamd` plugin for SpamAssassin filtering and training, and
 the `dmarc` plugin for DMARC aggregate reports. The latter recognizes gzip,
 ZIP, and plain XML reports and adds a human-readable HTML attachment while
-leaving the original report intact. Configure `dmarc` before `spamd` and set a
-whitelist for the report recipients: a recognized report is augmented and
+leaving the original report intact. It ignores and corrects a transfer encoding
+declared on a multipart body, which some senders set incorrectly. Configure
+`dmarc` before `spamd`, and set a whitelist for the report recipients: a
+recognized report is augmented and
 stops further plugin processing, while unrelated or invalid messages continue
 to spamd. This avoids changing the message before SpamAssassin sees ordinary
 mail; the added report attachment does invalidate the sender's DKIM body hash.

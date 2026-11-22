@@ -128,14 +128,23 @@ func (p *DMARCReportProcessor) Process(ctx context.Context, message *Message) (R
 			params = nil
 		}
 		mediaType = strings.ToLower(mediaType)
-		decoded, decodeErr := decodeMIMETransfer(data, transferEncoding, p.maxMessageSize)
-		if decodeErr != nil {
-			if isDMARCCandidate(mediaType, filename) {
-				p.warnCandidate(filename, decodeErr)
+		isMultipart := strings.HasPrefix(mediaType, "multipart/")
+		decoded := data
+		if isMultipart {
+			if !isIdentityTransferEncoding(transferEncoding) && p.logger != nil {
+				p.logger.Debug("ignoring Content-Transfer-Encoding on multipart", "media_type", mediaType, "transfer_encoding", transferEncoding)
 			}
-			return nil
+		} else {
+			var decodeErr error
+			decoded, decodeErr = decodeMIMETransfer(data, transferEncoding, p.maxMessageSize)
+			if decodeErr != nil {
+				if isDMARCCandidate(mediaType, filename) {
+					p.warnCandidate(filename, decodeErr)
+				}
+				return nil
+			}
 		}
-		if strings.HasPrefix(mediaType, "multipart/") {
+		if isMultipart {
 			boundary := params["boundary"]
 			if boundary == "" {
 				return nil
@@ -215,8 +224,20 @@ func (p *DMARCReportProcessor) Process(ctx context.Context, message *Message) (R
 
 	newBody := body
 	newHeader := top
-	mediaType, params, _ := mime.ParseMediaType(contentType)
-	if strings.EqualFold(mediaType, "multipart/mixed") && isIdentityTransferEncoding(parsed.Header.Get("Content-Transfer-Encoding")) {
+	mediaType, params, parseErr := mime.ParseMediaType(contentType)
+	if parseErr != nil {
+		mediaType = strings.ToLower(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]))
+		params = nil
+	}
+	mediaType = strings.ToLower(mediaType)
+	topTransferEncoding := parsed.Header.Get("Content-Transfer-Encoding")
+	if strings.HasPrefix(mediaType, "multipart/") && !isIdentityTransferEncoding(topTransferEncoding) {
+		newHeader = removeHeaderField(newHeader, "Content-Transfer-Encoding")
+		if contains8Bit(body) {
+			newHeader = appendHeader(newHeader, []byte("Content-Transfer-Encoding: 8bit"), lineEnding)
+		}
+	}
+	if strings.EqualFold(mediaType, "multipart/mixed") {
 		boundary := params["boundary"]
 		if boundary == "" {
 			p.logger.Warn("DMARC message cannot be updated", "error", "multipart/mixed has no boundary")
@@ -228,7 +249,7 @@ func (p *DMARCReportProcessor) Process(ctx context.Context, message *Message) (R
 			return Result{Decision: Accept}, nil
 		}
 	} else {
-		newBody, newHeader, err = wrapMessageAsMixed(top, body, separator, contentType, attachments, lineEnding)
+		newBody, newHeader, err = wrapMessageAsMixed(newHeader, body, separator, contentType, attachments, lineEnding)
 		if err != nil {
 			p.logger.Warn("DMARC message cannot be updated", "error", err)
 			return Result{Decision: Accept}, nil
@@ -590,6 +611,48 @@ func appendHeader(header, line []byte, lineEnding string) []byte {
 	result = append(result, []byte(lineEnding)...)
 	result = append(result, line...)
 	return result
+}
+
+func removeHeaderField(header []byte, name string) []byte {
+	var result []byte
+	var field [][]byte
+	removeField := false
+	flush := func() {
+		if len(field) == 0 {
+			return
+		}
+		if !removeField {
+			for _, line := range field {
+				result = append(result, line...)
+			}
+		}
+		field = nil
+	}
+	for _, line := range bytes.SplitAfter(header, []byte("\n")) {
+		trimmed := bytes.TrimRight(line, "\r\n")
+		if len(trimmed) == 0 {
+			continue
+		}
+		if trimmed[0] == ' ' || trimmed[0] == '\t' {
+			field = append(field, line)
+			continue
+		}
+		flush()
+		colon := bytes.IndexByte(trimmed, ':')
+		removeField = colon > 0 && strings.EqualFold(strings.TrimSpace(string(trimmed[:colon])), name)
+		field = append(field, line)
+	}
+	flush()
+	return bytes.TrimRight(result, "\r\n")
+}
+
+func contains8Bit(data []byte) bool {
+	for _, value := range data {
+		if value >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
 func appendMultipartAttachments(body []byte, boundary string, attachments []dmarcHTMLAttachment, lineEnding string) ([]byte, error) {
