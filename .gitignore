@@ -29,4 +29,5 @@ go.work.sum
 /mymail-send
 /mymail-password
 /mymail-dkim
+/.mymail-version
 /plugins/dmarc-samples/

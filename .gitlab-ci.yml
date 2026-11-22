@@ -1,10 +1,26 @@
 stages:
+  - build
   - image
 
 workflow:
   rules:
     - if: '$CI_COMMIT_TAG'
     - when: never
+
+build-binary:
+  stage: build
+  image: golang:1.27
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends make upx-ucl
+  script:
+    - make compress-mymail VERSION="$CI_COMMIT_TAG"
+  artifacts:
+    paths:
+      - mymail
+    expire_in: 1 day
+  rules:
+    - if: '$CI_COMMIT_TAG'
 
 build-and-push-image:
   stage: image
@@ -17,8 +33,10 @@ build-and-push-image:
     DOCKER_TLS_CERTDIR: ""
   before_script:
     - echo "$CI_REGISTRY_PASSWORD" | docker login "$CI_REGISTRY" --username "$CI_REGISTRY_USER" --password-stdin
+  needs:
+    - build-binary
   script:
-    - docker build --build-arg VERSION="$CI_COMMIT_TAG" --build-arg BUILT_ON="$(date -u +%Y-%m-%dT%H:%M:%SZ)" --tag "$CI_REGISTRY_IMAGE:$CI_COMMIT_TAG" .
+    - docker build --tag "$CI_REGISTRY_IMAGE:$CI_COMMIT_TAG" .
     - docker push "$CI_REGISTRY_IMAGE:$CI_COMMIT_TAG"
   rules:
     - if: '$CI_COMMIT_TAG'

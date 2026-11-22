@@ -15,15 +15,16 @@ DIST_DIR ?= dist
 BINARIES := mymail mymail-send mymail-password mymail-dkim
 UPX_FLAGS ?= --best --lzma
 BUILD_INPUTS := $(shell find . -path ./$(DIST_DIR) -prune -o -name '*.go' -print) go.mod go.sum
+VERSION_STAMP_DEP := $(shell if [ "$$(cat .mymail-version 2>/dev/null)" != "$(VERSION)" ]; then printf '.mymail-version'; fi)
 
-.PHONY: all build generate image push spamd-image spamd-push compress windows mac raspberry-pi risc-v test vet fmt clean
+.PHONY: all build generate image push spamd-image spamd-push compress compress-mymail windows mac raspberry-pi risc-v test vet fmt clean FORCE
 
 all: build
 
 build: $(BINARIES)
 
-image:
-	docker build --build-arg VERSION="$(VERSION)" --build-arg BUILT_ON="$(BUILT_ON)" --tag $(IMAGE_TAG) .
+image: compress-mymail
+	docker build --tag $(IMAGE_TAG) .
 
 push: image
 	docker push $(IMAGE_TAG)
@@ -34,8 +35,13 @@ spamd-image:
 spamd-push: spamd-image
 	docker push $(SPAMD_IMAGE_TAG)
 
-mymail: $(BUILD_INPUTS)
-	GOWORK=off $(GO) build -ldflags "-X main.version=$(VERSION) -X main.builtOn=$(BUILT_ON)" -o $@ ./cmd/mymail
+FORCE:
+
+.mymail-version: FORCE
+	@printf '%s\n' "$(VERSION)" | cmp -s - $@ || printf '%s\n' "$(VERSION)" > $@
+
+mymail: $(BUILD_INPUTS) $(VERSION_STAMP_DEP)
+	GOWORK=off CGO_ENABLED=0 GOOS=linux $(GO) build -trimpath -ldflags "-s -w -X main.version=$(VERSION) -X main.builtOn=$(BUILT_ON)" -o $@ ./cmd/mymail
 
 mymail-send: $(BUILD_INPUTS)
 	GOWORK=off $(GO) build -o $@ ./cmd/mymail-send
@@ -74,9 +80,22 @@ risc-v:
 	GOWORK=off GOOS=linux GOARCH=riscv64 $(GO) build -o $(DIST_DIR)/risc-v/mymail-password ./cmd/mymail-password
 	GOWORK=off GOOS=linux GOARCH=riscv64 $(GO) build -o $(DIST_DIR)/risc-v/mymail-dkim ./cmd/mymail-dkim
 
-compress: build
+define upx_compress
 	@command -v $(UPX) >/dev/null 2>&1 || { echo "error: $(UPX) is required for compression" >&2; exit 1; }
-	$(UPX) $(UPX_FLAGS) $(BINARIES)
+	@for binary in $(1); do \
+		if $(UPX) -q -t "$$binary" >/dev/null 2>&1; then \
+			echo "$$binary is already compressed"; \
+		else \
+			$(UPX) $(UPX_FLAGS) "$$binary" || exit $$?; \
+		fi; \
+	done
+endef
+
+compress: build
+	$(call upx_compress,$(BINARIES))
+
+compress-mymail: mymail
+	$(call upx_compress,mymail)
 
 test:
 	MYMAIL_TEST_SENDER="$(MYMAIL_TEST_SENDER)" MYMAIL_TEST_USERNAME="$(MYMAIL_TEST_USERNAME)" MYMAIL_TEST_ADDRESS="$(MYMAIL_TEST_ADDRESS)" GOWORK=off $(GO) test -race ./...
@@ -92,4 +111,5 @@ fmt:
 
 clean:
 	rm -f $(BINARIES)
+	rm -f .mymail-version
 	rm -rf $(DIST_DIR)

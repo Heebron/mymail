@@ -107,8 +107,9 @@ The `-version` flag prints the embedded version and exits without loading the
 configuration. `make` derives `VERSION` from the latest Git tag and revision
 by default; pass `VERSION=...` to set an explicit release version. Builds also
 embed `BUILT_ON` as a UTC RFC3339 timestamp, generated automatically by
-`make` or passed as a Docker build argument. Direct `go build` commands use
-the `devel` and `unknown` fallbacks unless they provide
+`make`; `make image` builds and reuses the static, stripped binary after UPX
+compression instead of compiling in the Dockerfile. Direct `go build` commands
+use the `devel` and `unknown` fallbacks unless they provide
 `-ldflags "-X main.version=... -X main.builtOn=..."`. The startup log includes
 both values.
 
