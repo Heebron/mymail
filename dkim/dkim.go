@@ -19,6 +19,8 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"mime"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -63,6 +65,145 @@ type Signer struct {
 // SetLogger configures an optional structured logger for recording DKIM signing activity.
 func (s *Signer) SetLogger(logger *slog.Logger) {
 	s.logger = logger
+}
+
+// DomainSigner selects a DKIM signer based on the first From address.
+type DomainSigner struct {
+	fallback *Signer
+	signers  map[string]*Signer
+	logger   *slog.Logger
+}
+
+// NewDomainSigner creates a signer that selects by From domain, with an
+// optional fallback signer for domains without an exact or parent match.
+func NewDomainSigner(fallback *Signer, signers ...*Signer) (*DomainSigner, error) {
+	if fallback == nil && len(signers) == 0 {
+		return nil, errors.New("at least one DKIM signer is required")
+	}
+
+	domainSigner := &DomainSigner{fallback: fallback, signers: make(map[string]*Signer)}
+	addSigner := func(signer *Signer) error {
+		if signer == nil {
+			return errors.New("DKIM signer is nil")
+		}
+		domain := normalizeDKIMDomain(signer.Domain())
+		if domain == "" {
+			return errors.New("DKIM signer domain is empty")
+		}
+		if _, ok := domainSigner.signers[domain]; ok {
+			return fmt.Errorf("duplicate DKIM signing domain %q", domain)
+		}
+		domainSigner.signers[domain] = signer
+		return nil
+	}
+	if fallback != nil {
+		if err := addSigner(fallback); err != nil {
+			return nil, err
+		}
+	}
+	for _, signer := range signers {
+		if err := addSigner(signer); err != nil {
+			return nil, err
+		}
+	}
+	return domainSigner, nil
+}
+
+// SetLogger configures logging for the selector and all contained signers.
+func (s *DomainSigner) SetLogger(logger *slog.Logger) {
+	if s == nil {
+		return
+	}
+	s.logger = logger
+	for _, signer := range s.signers {
+		signer.SetLogger(logger)
+	}
+}
+
+// SignerFor selects the signer for the first address in the first From header.
+func (s *DomainSigner) SignerFor(msg []byte) (*Signer, error) {
+	signer, _, _, err := s.signerFor(msg)
+	return signer, err
+}
+
+func (s *DomainSigner) signerFor(msg []byte) (*Signer, string, bool, error) {
+	if s == nil {
+		return nil, "", false, errors.New("DKIM domain signer is nil")
+	}
+	from, found := "", false
+	headers, _ := SplitMessage(msg)
+	for _, header := range ParseHeaders(headers) {
+		if header.Key == "from" {
+			from, found = header.Value, true
+			break
+		}
+	}
+	if !found {
+		return nil, "", false, errors.New("message missing required From header for DKIM signing")
+	}
+
+	parser := mail.AddressParser{WordDecoder: &mime.WordDecoder{
+		CharsetReader: func(_ string, input io.Reader) (io.Reader, error) {
+			return input, nil
+		},
+	}}
+	addresses, err := parser.ParseList(from)
+	if err != nil || len(addresses) == 0 {
+		if s.fallback != nil {
+			return s.fallback, "", true, nil
+		}
+		if err != nil {
+			return nil, "", false, fmt.Errorf("parse From header: %w", err)
+		}
+		return nil, "", false, errors.New("From header contains no addresses")
+	}
+
+	address := addresses[0].Address
+	at := strings.LastIndexByte(address, '@')
+	if at < 0 || at == len(address)-1 {
+		if s.fallback != nil {
+			return s.fallback, "", true, nil
+		}
+		return nil, "", false, fmt.Errorf("From address %q has no domain", address)
+	}
+	fromDomain := normalizeDKIMDomain(address[at+1:])
+	if fromDomain == "" {
+		if s.fallback != nil {
+			return s.fallback, "", true, nil
+		}
+		return nil, "", false, fmt.Errorf("From address %q has no domain", address)
+	}
+
+	for domain := fromDomain; domain != ""; {
+		if signer, ok := s.signers[domain]; ok {
+			return signer, fromDomain, false, nil
+		}
+		dot := strings.IndexByte(domain, '.')
+		if dot < 0 {
+			break
+		}
+		domain = domain[dot+1:]
+	}
+	if s.fallback != nil {
+		return s.fallback, fromDomain, true, nil
+	}
+	return nil, fromDomain, false, fmt.Errorf("no DKIM signer configured for From domain %q", fromDomain)
+}
+
+// Sign signs a message with the signer selected for its From domain.
+func (s *DomainSigner) Sign(msg []byte) ([]byte, error) {
+	signer, fromDomain, fallbackUsed, err := s.signerFor(msg)
+	if err != nil {
+		return nil, err
+	}
+	if fallbackUsed && s.logger != nil {
+		s.logger.Debug("DKIM fallback signer selected", "from_domain", fromDomain, "domain", signer.Domain(), "selector", signer.Selector())
+	}
+	return signer.Sign(msg)
+}
+
+func normalizeDKIMDomain(domain string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 }
 
 // NewSigner creates a new DKIM Signer with the given domain, selector, private key,

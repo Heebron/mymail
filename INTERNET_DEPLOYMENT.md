@@ -150,6 +150,20 @@ dkim:
   selector: selector1
 ```
 
+To sign mail for additional domains with their own keys, add `dkim_domains`.
+MyMail uses the first address in the `From` header, chooses an exact domain
+entry or the nearest parent-domain entry, and falls back to `dkim` when no
+entry matches. With no fallback, unmatched messages are sent unsigned and a
+warning is logged.
+
+```yaml
+dkim_domains:
+  - domain: example.net
+    private_key: /etc/mymail/dkim-example-net.key
+    public_key: /etc/mymail/dkim-example-net.pub
+    selector: selector1
+```
+
 You can generate the RSA key pair, PEM files, and DNS TXT record using `mymail-dkim`:
 
 ```sh
@@ -161,6 +175,9 @@ Publish the corresponding DKIM TXT record at your domain's DNS:
 ```text
 selector1._domainkey.example.com. TXT "v=DKIM1; k=rsa; p=<PUBLIC_KEY>"
 ```
+
+Repeat key generation and the TXT record for every domain listed in
+`dkim_domains`.
 
 After SPF and DKIM are working, publish DMARC in monitoring mode:
 

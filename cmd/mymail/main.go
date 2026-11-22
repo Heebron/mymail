@@ -283,6 +283,7 @@ func main() {
 			"public_key", cfg.DKIM.PublicKey,
 			"selector", cfg.DKIM.Selector,
 			"enabled", cfg.HasDKIM(),
+			"dkim_domains", dkimDomainLogFields(cfg.DKIMDomains),
 		)
 		logCleartextPasswordWarnings(logger, cfg.Users)
 		logSHA256PasswordWarnings(logger, cfg.Users)
@@ -432,16 +433,11 @@ func main() {
 	authLimiter := auth.NewLimiter(authConfig)
 	var dkimSigner func(msg []byte) ([]byte, error)
 	if !isRemoteOnly {
-		if cfg.HasDKIM() {
-			signer, err := dkim.NewSigner(cfg.DKIM.Domain, cfg.DKIM.Selector, cfg.DKIM.PrivateKey, cfg.DKIM.PublicKey)
-			if err != nil {
-				fatal("DKIM initialization failed", "error", err)
-			}
-			signer.SetLogger(logger)
-			dkimSigner = signer.Sign
-			logger.Info("DKIM key pair validated", "domain", cfg.DKIM.Domain, "selector", signer.Selector())
-			logger.Info("DKIM signing enabled", "domain", cfg.DKIM.Domain, "selector", signer.Selector())
-		} else {
+		dkimSigner, err = newDKIMSigner(&cfg, logger)
+		if err != nil {
+			fatal("DKIM initialization failed", "error", err)
+		}
+		if dkimSigner == nil {
 			logger.Info("DKIM signing disabled")
 		}
 	}
@@ -806,4 +802,54 @@ func findRemoteMailbox(mailboxes map[string]bool, address string) (string, bool)
 		}
 	}
 	return "", false
+}
+
+func newDKIMSigner(cfg *config.Config, logger *slog.Logger) (func([]byte) ([]byte, error), error) {
+	if cfg == nil || !cfg.HasDKIM() {
+		return nil, nil
+	}
+
+	newSigner := func(entry config.DKIMConfig) (*dkim.Signer, error) {
+		return dkim.NewSigner(entry.Domain, entry.Selector, entry.PrivateKey, entry.PublicKey)
+	}
+
+	var fallback *dkim.Signer
+	if cfg.DKIM.HasDKIM() {
+		var err error
+		fallback, err = newSigner(cfg.DKIM)
+		if err != nil {
+			return nil, fmt.Errorf("default DKIM signer: %w", err)
+		}
+		logger.Info("DKIM key pair validated", "domain", cfg.DKIM.Domain, "selector", fallback.Selector())
+		logger.Info("DKIM signing enabled", "domain", cfg.DKIM.Domain, "selector", fallback.Selector())
+	}
+
+	signers := make([]*dkim.Signer, 0, len(cfg.DKIMDomains))
+	for i, entry := range cfg.DKIMDomains {
+		signer, err := newSigner(entry)
+		if err != nil {
+			return nil, fmt.Errorf("dkim_domains[%d]: %w", i, err)
+		}
+		signers = append(signers, signer)
+		logger.Info("DKIM key pair validated", "domain", entry.Domain, "selector", signer.Selector())
+		logger.Info("DKIM signing enabled", "domain", entry.Domain, "selector", signer.Selector())
+	}
+
+	domainSigner, err := dkim.NewDomainSigner(fallback, signers...)
+	if err != nil {
+		return nil, err
+	}
+	domainSigner.SetLogger(logger)
+	return domainSigner.Sign, nil
+}
+
+func dkimDomainLogFields(entries []config.DKIMConfig) []map[string]string {
+	fields := make([]map[string]string, 0, len(entries))
+	for _, entry := range entries {
+		fields = append(fields, map[string]string{
+			"domain":   entry.Domain,
+			"selector": entry.Selector,
+		})
+	}
+	return fields
 }

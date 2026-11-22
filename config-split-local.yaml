@@ -42,6 +42,12 @@ auth_throttle:
 #   private_key_file: /etc/mymail/dkim-private.pem
 #   public_key_file: /etc/mymail/dkim-public.pem
 #   selector: mail
+# Optional keys for additional From domains. dkim is used as the fallback.
+# dkim_domains:
+#   - domain: example.com
+#     private_key_file: /etc/mymail/dkim-example-com-private.pem
+#     public_key_file: /etc/mymail/dkim-example-com-public.pem
+#     selector: mail
 
 # User accounts and credentials are configured only on the local instance.
 # It publishes mailbox addresses and aliases to the remote and handles the

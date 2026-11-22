@@ -37,7 +37,8 @@ this as my IMAP and SMTP production capability.
   recipients at other domains are forwarded to that domain's MX host only after SMTP
   authentication.
 - Outbound DKIM message signing (RFC 6376) with RSA-SHA256, relaxed header and
-  body canonicalization, and configurable domain, selector, and keys.
+  body canonicalization, configurable domain, selector, and keys, and optional
+  per-From-domain keys with a default fallback.
 - Receiving-side processor chain for spam filtering, malware scanning, or
   other application-specific policies, with independent processing for each
   local mailbox in a multi-recipient message.

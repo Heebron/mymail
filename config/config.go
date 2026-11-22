@@ -60,8 +60,8 @@ type DKIMConfig struct {
 // (domain, private key, public key, and selector) are present.
 func (d DKIMConfig) HasDKIM() bool {
 	return strings.TrimSpace(d.Domain) != "" &&
-		strings.TrimSpace(d.PrivateKey) != "" &&
-		strings.TrimSpace(d.PublicKey) != "" &&
+		(strings.TrimSpace(d.PrivateKey) != "" || strings.TrimSpace(d.PrivateKeyFile) != "") &&
+		(strings.TrimSpace(d.PublicKey) != "" || strings.TrimSpace(d.PublicKeyFile) != "") &&
 		strings.TrimSpace(d.Selector) != ""
 }
 
@@ -97,6 +97,8 @@ type Config struct {
 	HealthListen string `yaml:"health_listen"`
 	// DKIM configures outbound DKIM message signing.
 	DKIM DKIMConfig `yaml:"dkim,omitempty"`
+	// DKIMDomains configures additional signers selected by the From domain.
+	DKIMDomains []DKIMConfig `yaml:"dkim_domains,omitempty"`
 	// Plugins contains plugin names and their initialization settings.
 	Plugins []PluginConfig `yaml:"plugins,omitempty"`
 	// Users maps login addresses to mailbox and authentication settings.
@@ -189,17 +191,9 @@ func (c *Config) expandEnvironment() {
 	c.MaildirRoot = expandEnvironment(c.MaildirRoot)
 	c.Hostname = expandEnvironment(c.Hostname)
 	c.HealthListen = expandEnvironment(c.HealthListen)
-	c.DKIM.Domain = expandEnvironment(c.DKIM.Domain)
-	c.DKIM.PrivateKey = expandEnvironment(c.DKIM.PrivateKey)
-	c.DKIM.PublicKey = expandEnvironment(c.DKIM.PublicKey)
-	c.DKIM.Selector = expandEnvironment(c.DKIM.Selector)
-	c.DKIM.PrivateKeyFile = expandEnvironment(c.DKIM.PrivateKeyFile)
-	c.DKIM.PublicKeyFile = expandEnvironment(c.DKIM.PublicKeyFile)
-	if c.DKIM.PrivateKey == "" && c.DKIM.PrivateKeyFile != "" {
-		c.DKIM.PrivateKey = c.DKIM.PrivateKeyFile
-	}
-	if c.DKIM.PublicKey == "" && c.DKIM.PublicKeyFile != "" {
-		c.DKIM.PublicKey = c.DKIM.PublicKeyFile
+	expandDKIMConfig(&c.DKIM)
+	for index := range c.DKIMDomains {
+		expandDKIMConfig(&c.DKIMDomains[index])
 	}
 	c.SplitMode = expandEnvironment(c.SplitMode)
 	c.SplitListen = expandEnvironment(c.SplitListen)
@@ -219,6 +213,21 @@ func (c *Config) expandEnvironment() {
 	}
 }
 
+func expandDKIMConfig(d *DKIMConfig) {
+	d.Domain = expandEnvironment(d.Domain)
+	d.PrivateKey = expandEnvironment(d.PrivateKey)
+	d.PublicKey = expandEnvironment(d.PublicKey)
+	d.Selector = expandEnvironment(d.Selector)
+	d.PrivateKeyFile = expandEnvironment(d.PrivateKeyFile)
+	d.PublicKeyFile = expandEnvironment(d.PublicKeyFile)
+	if d.PrivateKey == "" && d.PrivateKeyFile != "" {
+		d.PrivateKey = d.PrivateKeyFile
+	}
+	if d.PublicKey == "" && d.PublicKeyFile != "" {
+		d.PublicKey = d.PublicKeyFile
+	}
+}
+
 func expandEnvironment(value string) string {
 	return os.Expand(value, func(key string) string {
 		if expanded, ok := os.LookupEnv(key); ok {
@@ -235,10 +244,17 @@ func expandPasswordHashEnvironment(value string) string {
 	return expandEnvironment(value)
 }
 
-// HasDKIM reports whether all four required DKIM configuration items
-// (domain, private key, public key, and selector) are present.
+// HasDKIM reports whether a complete default or domain-specific DKIM signer is configured.
 func (c *Config) HasDKIM() bool {
-	return c.DKIM.HasDKIM()
+	if c.DKIM.HasDKIM() {
+		return true
+	}
+	for _, signer := range c.DKIMDomains {
+		if signer.HasDKIM() {
+			return true
+		}
+	}
+	return false
 }
 
 // Validate checks listener, TLS, authentication, mailbox, and user settings.
@@ -294,30 +310,39 @@ func (c *Config) Validate() error {
 			return errors.New("maildir_root is required")
 		}
 	}
-	hasDKIMDomain := strings.TrimSpace(c.DKIM.Domain) != ""
-	hasDKIMPriv := strings.TrimSpace(c.DKIM.PrivateKey) != ""
-	hasDKIMPub := strings.TrimSpace(c.DKIM.PublicKey) != ""
-	hasDKIMSelector := strings.TrimSpace(c.DKIM.Selector) != ""
-	hasAnyDKIM := hasDKIMDomain || hasDKIMPriv || hasDKIMPub || hasDKIMSelector
-	hasAllDKIM := hasDKIMDomain && hasDKIMPriv && hasDKIMPub && hasDKIMSelector
-	if splitEnabled && c.IsSplitRemote() && !c.IsSplitLocal() && hasAnyDKIM {
-		return errors.New("remote role should not configure dkim; the local side signs outgoing mail")
+	if remoteOnly {
+		if hasAnyDKIMConfig(c.DKIM) {
+			return errors.New("remote role should not configure dkim; the local side signs outgoing mail")
+		}
+		for _, signer := range c.DKIMDomains {
+			if hasAnyDKIMConfig(signer) {
+				return errors.New("remote role should not configure dkim; the local side signs outgoing mail")
+			}
+		}
 	}
-	if hasAnyDKIM && !hasAllDKIM {
-		return errors.New("dkim domain, private_key, public_key, and selector must be configured together")
+	if err := validateDKIMConfig("dkim", c.DKIM); err != nil {
+		return err
 	}
-	if c.HasDKIM() {
-		privKey, err := dkim.LoadPrivateKey(c.DKIM.PrivateKey)
-		if err != nil {
-			return fmt.Errorf("dkim private key: %w", err)
+	seenDKIMDomains := make(map[string]struct{}, len(c.DKIMDomains)+1)
+	if c.DKIM.HasDKIM() {
+		seenDKIMDomains[normalizeConfiguredDKIMDomain(c.DKIM.Domain)] = struct{}{}
+	}
+	for index, signer := range c.DKIMDomains {
+		name := fmt.Sprintf("dkim_domains[%d]", index)
+		if !hasAnyDKIMConfig(signer) {
+			return fmt.Errorf("%s is empty; domain, private_key, public_key, and selector are required", name)
 		}
-		pubKey, err := dkim.LoadPublicKey(c.DKIM.PublicKey)
-		if err != nil {
-			return fmt.Errorf("dkim public key: %w", err)
+		if err := validateDKIMConfig(name, signer); err != nil {
+			return err
 		}
-		if err := dkim.ValidateKeyPair(privKey, pubKey); err != nil {
-			return fmt.Errorf("dkim key pair: %w", err)
+		if !signer.HasDKIM() {
+			continue
 		}
+		domain := normalizeConfiguredDKIMDomain(signer.Domain)
+		if _, ok := seenDKIMDomains[domain]; ok {
+			return fmt.Errorf("%s domain %q duplicates another DKIM signing domain", name, signer.Domain)
+		}
+		seenDKIMDomains[domain] = struct{}{}
 	}
 	if err := validateAuthThrottle(c.AuthThrottle); err != nil {
 		return err
@@ -485,6 +510,49 @@ func validateSplitConfig(c *Config) error {
 	certFile, keyFile := c.SplitCertificateFiles()
 	if strings.TrimSpace(certFile) == "" || strings.TrimSpace(keyFile) == "" {
 		return errors.New("split mode requires split_tls_cert_file and split_tls_key_file, or tls_cert_file and tls_key_file")
+	}
+	return nil
+}
+
+func hasAnyDKIMConfig(d DKIMConfig) bool {
+	return strings.TrimSpace(d.Domain) != "" ||
+		strings.TrimSpace(d.PrivateKey) != "" || strings.TrimSpace(d.PrivateKeyFile) != "" ||
+		strings.TrimSpace(d.PublicKey) != "" || strings.TrimSpace(d.PublicKeyFile) != "" ||
+		strings.TrimSpace(d.Selector) != ""
+}
+
+func normalizeConfiguredDKIMDomain(domain string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+}
+
+func validateDKIMConfig(name string, d DKIMConfig) error {
+	privateKey := d.PrivateKey
+	if strings.TrimSpace(privateKey) == "" {
+		privateKey = d.PrivateKeyFile
+	}
+	publicKey := d.PublicKey
+	if strings.TrimSpace(publicKey) == "" {
+		publicKey = d.PublicKeyFile
+	}
+	hasAny := strings.TrimSpace(d.Domain) != "" || strings.TrimSpace(privateKey) != "" ||
+		strings.TrimSpace(publicKey) != "" || strings.TrimSpace(d.Selector) != ""
+	if !hasAny {
+		return nil
+	}
+	if strings.TrimSpace(d.Domain) == "" || strings.TrimSpace(privateKey) == "" ||
+		strings.TrimSpace(publicKey) == "" || strings.TrimSpace(d.Selector) == "" {
+		return fmt.Errorf("%s domain, private_key, public_key, and selector must be configured together", name)
+	}
+	privKey, err := dkim.LoadPrivateKey(privateKey)
+	if err != nil {
+		return fmt.Errorf("%s private key: %w", name, err)
+	}
+	pubKey, err := dkim.LoadPublicKey(publicKey)
+	if err != nil {
+		return fmt.Errorf("%s public key: %w", name, err)
+	}
+	if err := dkim.ValidateKeyPair(privKey, pubKey); err != nil {
+		return fmt.Errorf("%s key pair: %w", name, err)
 	}
 	return nil
 }
