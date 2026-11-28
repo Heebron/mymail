@@ -907,7 +907,9 @@ func (s *Server) onDisconnected() {
 
 // reconnectInterval is how often the client retries connecting to the peer
 // when the connection is lost or not yet established.
-const reconnectInterval = 10 * time.Second
+var reconnectInterval = 10 * time.Second
+
+var dialTimeout = 10 * time.Second
 
 // Client connects to the remote split server and provides Send, Submit, and
 // Authenticate operations. It maintains a persistent TLS connection with
@@ -1039,7 +1041,7 @@ func (c *Client) Start(ctx context.Context) {
 				c.Logger.Info("split client connecting", "address", c.Addr, "connect_ip", c.ConnectIP)
 				conn, ln, err := c.dialAndHandshake(ctx)
 				if err != nil {
-					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					if ctx.Err() != nil {
 						c.closeConnection()
 						return
 					}
@@ -1097,7 +1099,7 @@ func (c *Client) Wait() {
 // Returns the net.Conn and the multiplexed link wrapper.
 // Caller must NOT hold c.connMu.
 func (c *Client) dialAndHandshake(ctx context.Context) (net.Conn, *link, error) {
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	dialer := &net.Dialer{Timeout: dialTimeout}
 	tlsConfig := c.TLSConfig
 	dialAddress := c.Addr
 	if c.ConnectIP != "" {
@@ -1135,6 +1137,10 @@ func (c *Client) dialAndHandshake(ctx context.Context) (net.Conn, *link, error) 
 	conn, err := tlsDialer.DialContext(ctx, "tcp", dialAddress)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dial split %s (connect_ip %q): %w; TLS diagnosis: %s", c.Addr, c.ConnectIP, err, explainTLSError(err, "client"))
+	}
+	if err := conn.SetDeadline(time.Now().Add(dialTimeout)); err != nil {
+		conn.Close()
+		return nil, nil, fmt.Errorf("split handshake deadline: %w", err)
 	}
 	writer := bufio.NewWriter(conn)
 	reader := bufio.NewReader(conn)
@@ -1183,6 +1189,10 @@ func (c *Client) dialAndHandshake(ctx context.Context) (net.Conn, *link, error) 
 			c.awaitRemoteClose(conn, reader)
 			return nil, nil, &VersionMismatchError{LocalVersion: displayVersion(c.Version), RemoteVersion: peer.displayVersion()}
 		}
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		conn.Close()
+		return nil, nil, fmt.Errorf("clear split handshake deadline: %w", err)
 	}
 
 	// Create the multiplexed link wrapper and start the reader loop.
