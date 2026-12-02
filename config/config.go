@@ -56,6 +56,12 @@ type DKIMConfig struct {
 	PublicKeyFile string `yaml:"public_key_file,omitempty"`
 }
 
+// TLSCertificate identifies a certificate and private key used by TLS listeners.
+type TLSCertificate struct {
+	Cert string `yaml:"cert"`
+	Key  string `yaml:"key"`
+}
+
 // HasDKIM reports whether all four required DKIM configuration items
 // (domain, private key, public key, and selector) are present.
 func (d DKIMConfig) HasDKIM() bool {
@@ -81,12 +87,19 @@ type Config struct {
 	IMAPListen string `yaml:"imap_listen"`
 	// IMAPTLSListen is the optional implicit-TLS IMAP listener address.
 	IMAPTLSListen string `yaml:"imap_tls_listen,omitempty"`
-	// IMAPRequireSTARTTLS requires TLS before IMAP authentication.
+	// IMAPRequireSTARTTLS requires ServerCerts before IMAP authentication.
 	IMAPRequireSTARTTLS bool `yaml:"imap_require_starttls,omitempty"`
-	// TLSCertFile and TLSKeyFile identify the certificate pair used by TLS
-	// listeners.
+	// TLSCertFile identifies the deprecated primary certificate file used by
+	// server_certs listeners.
+	// Deprecated: use ServerCerts instead.
 	TLSCertFile string `yaml:"tls_cert_file,omitempty"`
-	TLSKeyFile  string `yaml:"tls_key_file,omitempty"`
+	// TLSKeyFile identifies the deprecated primary private key file used by server_certs
+	// listeners.
+	// Deprecated: use ServerCerts instead.
+	TLSKeyFile string `yaml:"tls_key_file,omitempty"`
+	// ServerCerts contains server_certs pairs selected by the client's SNI. The
+	// first entry is used as the default when no deprecated primary pair is configured.
+	ServerCerts []TLSCertificate `yaml:"server_certs,omitempty"`
 	// AuthThrottle configures shared authentication limits.
 	AuthThrottle auth.Config `yaml:"auth_throttle"`
 	// MaildirRoot contains the per-user Maildir directories.
@@ -106,15 +119,15 @@ type Config struct {
 	// SplitMode enables split operation when set to "on". In split mode the
 	// daemon runs as either the "local" side (behind the ISP firewall, serving
 	// IMAP) or the "remote" side (in cloud infrastructure, handling external
-	// SMTP delivery). The two sides communicate over a TLS link.
+	// SMTP delivery). The two sides communicate over a ServerCerts link.
 	SplitMode string `yaml:"split_mode,omitempty"`
-	// SplitListen is the TCP address the split TLS listener binds to. When set,
+	// SplitListen is the TCP address the split ServerCerts listener binds to. When set,
 	// this instance acts as the "remote" side (accepts connections from the
 	// local side). Either split_listen or split_connect is required when
 	// split_mode is "on"; both can be set for full bidirectional operation.
 	SplitListen string `yaml:"split_listen,omitempty"`
 	// SplitTLSCertFile and SplitTLSKeyFile identify the certificate pair used
-	// on the split link. When omitted, the main TLS certificate pair is used.
+	// on the split link. When omitted, the main ServerCerts certificate pair is used.
 	SplitTLSCertFile string `yaml:"split_tls_cert_file,omitempty"`
 	SplitTLSKeyFile  string `yaml:"split_tls_key_file,omitempty"`
 	// SplitConnect is the TCP address of the peer split server. When set, this
@@ -123,7 +136,7 @@ type Config struct {
 	// remote is unreachable, falling back to direct MX relay.
 	SplitConnect string `yaml:"split_connect,omitempty"`
 	// SplitConnectIP overrides DNS resolution for the host in SplitConnect,
-	// while SplitConnect's hostname remains the TLS server name.
+	// while SplitConnect's hostname remains the ServerCerts server name.
 	SplitConnectIP string `yaml:"split_connect_ip,omitempty"`
 	// SplitCACertFile is the CA certificate file used to verify client
 	// certificates accepted by the split listener and the peer's certificate on
@@ -140,7 +153,7 @@ type Config struct {
 	// client certificate. When set on the remote, the split connection is
 	// rejected unless the connecting client's certificate subject matches
 	// exactly. This provides an additional layer of authentication beyond
-	// mutual TLS.
+	// mutual ServerCerts.
 	SplitLocalClientDN string `yaml:"split_local_client_dn,omitempty"`
 }
 
@@ -186,6 +199,10 @@ func (c *Config) expandEnvironment() {
 	c.IMAPTLSListen = expandEnvironment(c.IMAPTLSListen)
 	c.TLSCertFile = expandEnvironment(c.TLSCertFile)
 	c.TLSKeyFile = expandEnvironment(c.TLSKeyFile)
+	for index := range c.ServerCerts {
+		c.ServerCerts[index].Cert = expandEnvironment(c.ServerCerts[index].Cert)
+		c.ServerCerts[index].Key = expandEnvironment(c.ServerCerts[index].Key)
+	}
 	c.SplitTLSCertFile = expandEnvironment(c.SplitTLSCertFile)
 	c.SplitTLSKeyFile = expandEnvironment(c.SplitTLSKeyFile)
 	c.MaildirRoot = expandEnvironment(c.MaildirRoot)
@@ -257,7 +274,7 @@ func (c *Config) HasDKIM() bool {
 	return false
 }
 
-// Validate checks listener, TLS, authentication, mailbox, and user settings.
+// Validate checks listener, ServerCerts, authentication, mailbox, and user settings.
 func (c *Config) Validate() error {
 	c.SMTPRelayNetwork = strings.ToLower(strings.TrimSpace(c.SMTPRelayNetwork))
 	switch c.SMTPRelayNetwork {
@@ -272,9 +289,6 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
-	if !remoteOnly && strings.TrimSpace(c.SMTPTLSListen) != "" && (strings.TrimSpace(c.TLSCertFile) == "" || strings.TrimSpace(c.TLSKeyFile) == "") {
-		return errors.New("smtp_tls_listen requires tls_cert_file and tls_key_file")
-	}
 	if splitEnabled && c.IsSplitRemote() {
 		// Remote side does not need IMAP; only SMTP is required.
 		if strings.TrimSpace(c.SMTPListen) == "" {
@@ -285,17 +299,26 @@ func (c *Config) Validate() error {
 			return errors.New("smtp_listen and imap_listen are required")
 		}
 	}
-	hasTLSListener := strings.TrimSpace(c.IMAPTLSListen) != "" || strings.TrimSpace(c.SMTPTLSListen) != ""
 	hasTLSFiles := strings.TrimSpace(c.TLSCertFile) != "" || strings.TrimSpace(c.TLSKeyFile) != ""
-	hasTLSCertAndKey := strings.TrimSpace(c.TLSCertFile) != "" && strings.TrimSpace(c.TLSKeyFile) != ""
-	if hasTLSFiles && !hasTLSCertAndKey {
-		return errors.New("tls_cert_file and tls_key_file must be configured together")
+	hasPrimaryTLSCertAndKey := strings.TrimSpace(c.TLSCertFile) != "" && strings.TrimSpace(c.TLSKeyFile) != ""
+	if hasTLSFiles && !hasPrimaryTLSCertAndKey {
+		return errors.New("tls_cert_file and tls_key_file must be configured together (deprecated; use server_certs)")
+	}
+	for index, certificate := range c.ServerCerts {
+		if strings.TrimSpace(certificate.Cert) == "" || strings.TrimSpace(certificate.Key) == "" {
+			return fmt.Errorf("server_certs[%d] requires both cert and key", index)
+		}
+	}
+	hasTLSCertAndKey := hasPrimaryTLSCertAndKey || len(c.ServerCerts) > 0
+	hasTLSListener := strings.TrimSpace(c.IMAPTLSListen) != "" || strings.TrimSpace(c.SMTPTLSListen) != ""
+	if !remoteOnly && strings.TrimSpace(c.SMTPTLSListen) != "" && !hasTLSCertAndKey {
+		return errors.New("smtp_tls_listen requires at least one server_certs entry (or the deprecated tls_cert_file and tls_key_file)")
 	}
 	if !remoteOnly && (hasTLSListener || c.IMAPRequireSTARTTLS) && !hasTLSCertAndKey {
-		return errors.New("tls_cert_file and tls_key_file must be configured together")
+		return errors.New("imap TLS requires at least one server_certs entry (or the deprecated tls_cert_file and tls_key_file)")
 	}
 	if !remoteOnly && strings.TrimSpace(c.SMTPListen) != "" && !hasTLSCertAndKey {
-		return errors.New("smtp_listen requires tls_cert_file and tls_key_file because STARTTLS is always required")
+		return errors.New("smtp_listen requires at least one server_certs entry because STARTTLS is always required (or the deprecated tls_cert_file and tls_key_file)")
 	}
 	if strings.TrimSpace(c.Hostname) == "" {
 		return errors.New("hostname is required")
@@ -456,12 +479,31 @@ func (c *Config) IsSplitLocal() bool {
 }
 
 // SplitCertificateFiles returns the split TLS certificate pair when set,
-// otherwise it falls back to the main TLS certificate pair.
+// otherwise it falls back to the first server_certs certificate pair.
 func (c *Config) SplitCertificateFiles() (certFile, keyFile string) {
 	if strings.TrimSpace(c.SplitTLSCertFile) != "" || strings.TrimSpace(c.SplitTLSKeyFile) != "" {
 		return c.SplitTLSCertFile, c.SplitTLSKeyFile
 	}
-	return c.TLSCertFile, c.TLSKeyFile
+	pairs := c.TLSCertificateFiles()
+	if len(pairs) == 0 {
+		return "", ""
+	}
+	return pairs[0].Cert, pairs[0].Key
+}
+
+// UsesDeprecatedTLSFiles reports whether either deprecated ServerCerts file field is set.
+func (c *Config) UsesDeprecatedTLSFiles() bool {
+	return strings.TrimSpace(c.TLSCertFile) != "" || strings.TrimSpace(c.TLSKeyFile) != ""
+}
+
+// TLSCertificateFiles returns the deprecated primary pair followed by server_certs entries.
+func (c *Config) TLSCertificateFiles() []TLSCertificate {
+	certificates := make([]TLSCertificate, 0, len(c.ServerCerts)+1)
+	if strings.TrimSpace(c.TLSCertFile) != "" || strings.TrimSpace(c.TLSKeyFile) != "" {
+		certificates = append(certificates, TLSCertificate{Cert: c.TLSCertFile, Key: c.TLSKeyFile})
+	}
+	certificates = append(certificates, c.ServerCerts...)
+	return certificates
 }
 
 func validateSplitConfig(c *Config) error {
@@ -509,7 +551,7 @@ func validateSplitConfig(c *Config) error {
 	}
 	certFile, keyFile := c.SplitCertificateFiles()
 	if strings.TrimSpace(certFile) == "" || strings.TrimSpace(keyFile) == "" {
-		return errors.New("split mode requires split_tls_cert_file and split_tls_key_file, or tls_cert_file and tls_key_file")
+		return errors.New("split mode requires split_tls_cert_file and split_tls_key_file, or a server_certs entry (or the deprecated tls_cert_file and tls_key_file)")
 	}
 	return nil
 }

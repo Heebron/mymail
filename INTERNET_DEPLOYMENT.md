@@ -94,10 +94,16 @@ smtp_cleartext_listen: 0.0.0.0:25
 smtp_tls_listen: 0.0.0.0:465
 imap_listen: 127.0.0.1:1143
 imap_tls_listen: 0.0.0.0:993
-tls_cert_file: /etc/mymail/tls.crt
-tls_key_file: /etc/mymail/tls.key
+server_certs:
+  - cert: /etc/mymail/tls.crt
+    key: /etc/mymail/tls.key
 imap_require_starttls: true
 ```
+
+The first `server_certs:` entry is the default certificate and split TLS fallback unless
+a dedicated split certificate is configured. The legacy `tls_cert_file` and
+`tls_key_file` fields remain supported for compatibility but are deprecated;
+move an existing pair into the first `server_certs:` entry.
 
 Expose TCP `25`, `465`, `587`, and `993` in the cloud and host firewalls. The MX
 record must reach public TCP `25`. Do not expose plaintext IMAP `:1143`

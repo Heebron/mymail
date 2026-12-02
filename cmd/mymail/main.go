@@ -72,6 +72,24 @@ func logSHA256PasswordWarnings(logger *slog.Logger, users map[string]config.User
 	}
 }
 
+func logDeprecatedTLSFileWarning(logger *slog.Logger, cfg *config.Config) {
+	if !cfg.UsesDeprecatedTLSFiles() {
+		return
+	}
+	logger.Warn("tls_cert_file and tls_key_file are deprecated; move the certificate pair to the first server_certs entry",
+		"tls_cert_file", cfg.TLSCertFile,
+		"tls_key_file", cfg.TLSKeyFile,
+	)
+}
+
+func logConfigurationTLS(logger *slog.Logger, cfg *config.Config) {
+	fields := []any{"server_certs", cfg.ServerCerts}
+	if cfg.UsesDeprecatedTLSFiles() {
+		fields = append([]any{"tls_cert_file", cfg.TLSCertFile, "tls_key_file", cfg.TLSKeyFile}, fields...)
+	}
+	logger.Info("configuration TLS", fields...)
+}
+
 func logCleartextPasswordWarnings(logger *slog.Logger, users map[string]config.User) {
 	usernames := make([]string, 0, len(users))
 	for username, user := range users {
@@ -136,6 +154,10 @@ func certificateSANs(cert *x509.Certificate) []string {
 const certExpiryWarningThreshold = 30 * 24 * time.Hour
 
 func checkTLSCertificateExpiration(logger *slog.Logger, cert *x509.Certificate, certFile string, now time.Time) (bool, time.Duration) {
+	return warnTLSCertificateExpiration(logger, cert, now, "tls_cert_file", certFile)
+}
+
+func warnTLSCertificateExpiration(logger *slog.Logger, cert *x509.Certificate, now time.Time, attrs ...any) (bool, time.Duration) {
 	if cert == nil {
 		return false, 0
 	}
@@ -143,13 +165,14 @@ func checkTLSCertificateExpiration(logger *slog.Logger, cert *x509.Certificate, 
 	if expiresIn <= certExpiryWarningThreshold {
 		if logger != nil {
 			daysRemaining := int(expiresIn / (24 * time.Hour))
-			logger.Warn("TLS certificate expires soon",
-				"tls_cert_file", certFile,
+			warningAttrs := append([]any(nil), attrs...)
+			warningAttrs = append(warningAttrs,
 				"subject_dn", cert.Subject.String(),
 				"not_after", cert.NotAfter.UTC().Format(time.RFC3339),
 				"expires_in", expiresIn.Round(time.Second).String(),
 				"days_remaining", daysRemaining,
 			)
+			logger.Warn("TLS certificate expires soon", warningAttrs...)
 		}
 		return true, expiresIn
 	}
@@ -187,7 +210,9 @@ func loadSplitTLSConfig(cfg *config.Config, logger *slog.Logger) (*tls.Config, e
 	if err != nil {
 		return nil, fmt.Errorf("load split TLS certificate: %w", err)
 	}
-	if certFile != cfg.TLSCertFile || keyFile != cfg.TLSKeyFile {
+	pairs := cfg.TLSCertificateFiles()
+	firstTLSPair := len(pairs) > 0 && certFile == pairs[0].Cert && keyFile == pairs[0].Key
+	if !firstTLSPair {
 		if _, _, err := logTLSCertificate(logger, &certificate, certFile); err != nil {
 			return nil, fmt.Errorf("log split TLS certificate: %w", err)
 		}
@@ -236,6 +261,7 @@ func main() {
 		fatal("configuration failed", "error", err)
 	}
 	logger.Info("configuration loaded", "path", *configPath)
+	logDeprecatedTLSFileWarning(logger, &cfg)
 	splitEnabled := cfg.SplitMode == "on"
 	// In remote-only split mode, log only what is relevant to that role.
 	isRemoteOnly := splitEnabled && cfg.IsSplitRemote() && !cfg.IsSplitLocal()
@@ -256,10 +282,7 @@ func main() {
 			"imap_tls_listen", cfg.IMAPTLSListen,
 		)
 	}
-	logger.Info("configuration TLS",
-		"tls_cert_file", cfg.TLSCertFile,
-		"tls_key_file", cfg.TLSKeyFile,
-	)
+	logConfigurationTLS(logger, &cfg)
 	if !isRemoteOnly {
 		logger.Info("configuration IMAP TLS",
 			"imap_require_starttls", cfg.IMAPRequireSTARTTLS,
@@ -307,7 +330,7 @@ func main() {
 				"listen", cfg.SplitListen,
 				"connect", cfg.SplitConnect,
 				"connect_ip", cfg.SplitConnectIP,
-				"tls_cert_file", splitTLSCertFile,
+				"split_tls_cert_file", splitTLSCertFile,
 				"insecure_skip_verify", cfg.SplitInsecureSkipVerify,
 				"ignore_server_name", cfg.SplitIgnoreServerName,
 			)
@@ -315,42 +338,32 @@ func main() {
 			logger.Info("configuration split mode",
 				"mode", splitModeLabel,
 				"listen", cfg.SplitListen,
-				"tls_cert_file", splitTLSCertFile,
+				"split_tls_cert_file", splitTLSCertFile,
 			)
 		} else if cfg.IsSplitLocal() {
 			logger.Info("configuration split mode",
 				"mode", splitModeLabel,
 				"connect", cfg.SplitConnect,
 				"connect_ip", cfg.SplitConnectIP,
-				"tls_cert_file", splitTLSCertFile,
+				"split_tls_cert_file", splitTLSCertFile,
 				"insecure_skip_verify", cfg.SplitInsecureSkipVerify,
 				"ignore_server_name", cfg.SplitIgnoreServerName,
 			)
 		}
 	}
 
-	var tlsConfig *tls.Config
-	if cfg.TLSCertFile != "" || cfg.TLSKeyFile != "" {
-		certificate, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
-		if err != nil {
-			fatal("TLS certificate initialization failed", "error", err)
-		}
-		if _, _, err := logTLSCertificate(logger, &certificate, cfg.TLSCertFile); err != nil {
-			fatal("TLS certificate initialization failed", "error", err)
-		}
-		tlsConfig = &tls.Config{
-			Certificates: []tls.Certificate{certificate},
-			MinVersion:   tls.VersionTLS12,
-		}
+	tlsConfig, err := loadServerTLSConfig(&cfg, logger)
+	if err != nil {
+		fatal("TLS certificate initialization failed", "error", err)
 	}
-	// A remote-only instance serves the SMTP certificate sent by the local over
-	// the split link. A configured tls_cert_file is used until one arrives.
+	// A remote-only instance serves the SMTP certificates sent by the local over
+	// the split link. Configured certificates are used until the local connects.
 	var peerCertificates *peerCertificateStore
 	if isRemoteOnly {
 		peerCertificates = newPeerCertificateStore(cfg.Hostname, logger)
 		if tlsConfig != nil {
-			peerCertificates.SetCertificate(&tlsConfig.Certificates[0])
-			logger.Info("SMTP TLS certificate from tls_cert_file will be replaced when the split local sends one")
+			peerCertificates.Seed(tlsConfig.Certificates)
+			logger.Info("SMTP TLS certificates from local configuration will be replaced when the split local sends certificates")
 		} else {
 			logger.Info("SMTP TLS waiting for a certificate from the split local")
 		}
@@ -574,6 +587,7 @@ func main() {
 		}
 		if peerCertificates != nil {
 			splitSrv.OnTLSCertificate = peerCertificates.Set
+			splitSrv.OnTLSCertificatesDone = peerCertificates.CompleteRefresh
 		}
 	}
 
@@ -632,6 +646,9 @@ func main() {
 			logger.Info("remote mailbox cache refreshed", "count", len(addresses))
 		}
 		splitSrv.OnConnected = func() {
+			if peerCertificates != nil {
+				peerCertificates.BeginRefresh()
+			}
 			logger.Info("local connected to remote, resuming SMTP")
 		}
 		splitSrv.OnDisconnected = func() {
@@ -659,11 +676,11 @@ func main() {
 			if err := splitClient.SendMailboxList(localMailboxAddresses); err != nil {
 				logger.Error("split mailbox list send failed", "error", err)
 			}
-			// Send the SMTP certificate in the background so an older remote that
-			// never answers cannot delay the reconnect loop.
+			// Send the SMTP certificates in the background so network stalls do
+			// not delay the reconnect loop.
 			go func() {
-				if err := sendSplitTLSCertificate(&cfg, splitClient.SendTLSCertificate, logger); err != nil {
-					logger.Warn("split TLS certificate send failed; the remote must use its own tls_cert_file", "tls_cert_file", cfg.TLSCertFile, "error", err)
+				if err := sendSplitTLSCertificate(&cfg, splitClient.SendTLSCertificate, splitClient.SendTLSCertificatesDone, logger); err != nil {
+					logger.Warn("split TLS certificate send failed; the remote must configure server_certs entries", "tls_cert_file", cfg.TLSCertFile, "server_certs", cfg.ServerCerts, "error", err)
 				}
 			}()
 		}
@@ -851,4 +868,23 @@ func dkimDomainLogFields(entries []config.DKIMConfig) []map[string]string {
 		})
 	}
 	return fields
+}
+
+func loadServerTLSConfig(cfg *config.Config, logger *slog.Logger) (*tls.Config, error) {
+	pairs := cfg.TLSCertificateFiles()
+	if len(pairs) == 0 {
+		return nil, nil
+	}
+	certificates := make([]tls.Certificate, 0, len(pairs))
+	for index, pair := range pairs {
+		certificate, err := tls.LoadX509KeyPair(pair.Cert, pair.Key)
+		if err != nil {
+			return nil, fmt.Errorf("load TLS certificate pair %d (%s): %w", index, pair.Cert, err)
+		}
+		if _, _, err := logTLSCertificate(logger, &certificate, pair.Cert); err != nil {
+			return nil, fmt.Errorf("inspect TLS certificate pair %d (%s): %w", index, pair.Cert, err)
+		}
+		certificates = append(certificates, certificate)
+	}
+	return &tls.Config{Certificates: certificates, MinVersion: tls.VersionTLS12}, nil
 }

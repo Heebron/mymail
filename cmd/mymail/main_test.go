@@ -51,6 +51,63 @@ func TestConfigLogUsersRedactsPasswords(t *testing.T) {
 	}
 }
 
+func TestLogDeprecatedTLSFileWarning(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, nil))
+	logDeprecatedTLSFileWarning(logger, &config.Config{
+		TLSCertFile: "legacy.crt",
+		TLSKeyFile:  "legacy.key",
+	})
+	if !strings.Contains(output.String(), "deprecated") || !strings.Contains(output.String(), "first server_certs entry") {
+		t.Fatalf("deprecated TLS warning = %q, want migration warning", output.String())
+	}
+	if !strings.Contains(output.String(), "legacy.crt") || !strings.Contains(output.String(), "legacy.key") {
+		t.Fatalf("deprecated TLS warning omits configured paths: %q", output.String())
+	}
+
+	output.Reset()
+	logDeprecatedTLSFileWarning(logger, &config.Config{
+		ServerCerts: []config.TLSCertificate{{Cert: "current.crt", Key: "current.key"}},
+	})
+	if output.Len() != 0 {
+		t.Fatalf("TLS entries-only configuration produced a deprecated-field warning: %s", output.String())
+	}
+}
+
+func TestLogConfigurationTLSFields(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, nil))
+	logConfigurationTLS(logger, &config.Config{
+		ServerCerts: []config.TLSCertificate{{Cert: "server.crt", Key: "server.key"}},
+	})
+
+	var record map[string]any
+	if err := json.Unmarshal(output.Bytes(), &record); err != nil {
+		t.Fatalf("decode configuration TLS log: %v", err)
+	}
+	if record["msg"] != "configuration TLS" {
+		t.Fatalf("configuration TLS log = %#v", record)
+	}
+	if _, ok := record["tls_cert_file"]; ok {
+		t.Fatalf("configuration TLS log includes unset tls_cert_file: %#v", record)
+	}
+	if _, ok := record["tls_key_file"]; ok {
+		t.Fatalf("configuration TLS log includes unset tls_key_file: %#v", record)
+	}
+	if _, ok := record["server_certs"]; !ok {
+		t.Fatalf("configuration TLS log omits server_certs: %#v", record)
+	}
+
+	output.Reset()
+	logConfigurationTLS(logger, &config.Config{TLSCertFile: "legacy.crt", TLSKeyFile: "legacy.key"})
+	if err := json.Unmarshal(output.Bytes(), &record); err != nil {
+		t.Fatalf("decode legacy configuration TLS log: %v", err)
+	}
+	if record["tls_cert_file"] != "legacy.crt" || record["tls_key_file"] != "legacy.key" {
+		t.Fatalf("legacy TLS fields missing from configuration log: %#v", record)
+	}
+}
+
 func TestLogConfigUsersWritesOneRecordPerUser(t *testing.T) {
 	var output bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&output, nil))
@@ -260,6 +317,32 @@ func TestLoadSplitTLSConfigFallsBackToMainCertificate(t *testing.T) {
 	}
 }
 
+func TestLoadSplitTLSConfigFallsBackToFirstTLSEntryWithoutDuplicateLog(t *testing.T) {
+	tmpDir := t.TempDir()
+	certFile := filepath.Join(tmpDir, "tls.crt")
+	keyFile := filepath.Join(tmpDir, "tls.key")
+	writeTestTLSCertificatePair(t, certFile, keyFile, generateTestTLSCertificate(t, pkix.Name{CommonName: "tls.example.test"}, nil, nil, nil, nil))
+
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, nil))
+	tlsConfig, err := loadSplitTLSConfig(&config.Config{
+		ServerCerts: []config.TLSCertificate{{Cert: certFile, Key: keyFile}},
+	}, logger)
+	if err != nil {
+		t.Fatalf("loadSplitTLSConfig() error = %v", err)
+	}
+	leaf, err := x509.ParseCertificate(tlsConfig.Certificates[0].Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leaf.Subject.CommonName != "tls.example.test" {
+		t.Fatalf("fallback certificate CN = %q, want tls.example.test", leaf.Subject.CommonName)
+	}
+	if output.Len() != 0 {
+		t.Fatalf("first server_certs entry was logged twice as a split certificate: %s", output.String())
+	}
+}
+
 func TestLoadSplitTLSConfigMissingCertificateReturnsError(t *testing.T) {
 	_, err := loadSplitTLSConfig(&config.Config{
 		TLSCertFile: "/missing/main.crt",
@@ -268,6 +351,68 @@ func TestLoadSplitTLSConfigMissingCertificateReturnsError(t *testing.T) {
 	if err == nil {
 		t.Fatal("loadSplitTLSConfig() succeeded with missing certificate files")
 	}
+}
+
+func TestLoadServerTLSConfigSelectsCertificateBySNI(t *testing.T) {
+	tmpDir := t.TempDir()
+	primaryCert := filepath.Join(tmpDir, "primary.crt")
+	primaryKey := filepath.Join(tmpDir, "primary.key")
+	extraOneCert := filepath.Join(tmpDir, "extra-one.crt")
+	extraOneKey := filepath.Join(tmpDir, "extra-one.key")
+	extraTwoCert := filepath.Join(tmpDir, "extra-two.crt")
+	extraTwoKey := filepath.Join(tmpDir, "extra-two.key")
+	writeTestTLSCertificatePair(t, primaryCert, primaryKey, generateTestTLSCertificate(t, pkix.Name{CommonName: "primary.example.test"}, []string{"primary.example.test"}, nil, nil, nil))
+	writeTestTLSCertificatePair(t, extraOneCert, extraOneKey, generateTestTLSCertificate(t, pkix.Name{CommonName: "one.example.test"}, []string{"one.example.test"}, nil, nil, nil))
+	writeTestTLSCertificatePair(t, extraTwoCert, extraTwoKey, generateTestTLSCertificate(t, pkix.Name{CommonName: "two.example.test"}, []string{"two.example.test"}, nil, nil, nil))
+
+	tlsConfig, err := loadServerTLSConfig(&config.Config{
+		TLSCertFile: primaryCert,
+		TLSKeyFile:  primaryKey,
+		ServerCerts: []config.TLSCertificate{
+			{Cert: extraOneCert, Key: extraOneKey},
+			{Cert: extraTwoCert, Key: extraTwoKey},
+		},
+	}, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	if err != nil {
+		t.Fatalf("loadServerTLSConfig() error = %v", err)
+	}
+	if len(tlsConfig.Certificates) != 3 {
+		t.Fatalf("loaded certificates = %d, want 3", len(tlsConfig.Certificates))
+	}
+
+	for serverName, wantCommonName := range map[string]string{
+		"one.example.test":     "one.example.test",
+		"two.example.test":     "two.example.test",
+		"unknown.example.test": "primary.example.test",
+		"":                     "primary.example.test",
+	} {
+		if got := handshakeConfiguredCommonName(t, tlsConfig, serverName); got != wantCommonName {
+			t.Errorf("TLS certificate for SNI %q has CN %q, want %q", serverName, got, wantCommonName)
+		}
+	}
+}
+
+func handshakeConfiguredCommonName(t *testing.T, tlsConfig *tls.Config, serverName string) string {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	server := tls.Server(serverConn, tlsConfig)
+	client := tls.Client(clientConn, &tls.Config{ServerName: serverName, InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+	serverHandshake := make(chan error, 1)
+	go func() { serverHandshake <- server.Handshake() }()
+	if err := client.Handshake(); err != nil {
+		_ = client.Close()
+		_ = server.Close()
+		t.Fatalf("TLS handshake for %q: %v", serverName, err)
+	}
+	if err := <-serverHandshake; err != nil {
+		_ = client.Close()
+		_ = server.Close()
+		t.Fatalf("server TLS handshake for %q: %v", serverName, err)
+	}
+	commonName := client.ConnectionState().PeerCertificates[0].Subject.CommonName
+	_ = client.Close()
+	_ = server.Close()
+	return commonName
 }
 
 func TestLogTLSCertificate(t *testing.T) {

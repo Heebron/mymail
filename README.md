@@ -147,10 +147,13 @@ TLS and makes `AUTH` available only after `STARTTLS`), SMTP submission `:587`
 (always requiring `STARTTLS`), optional implicit-TLS SMTP submission `:465`,
 and IMAP `:1143`.
 Use a reverse proxy, firewall rules, or privileged socket activation when
-exposing standard ports. Set `tls_cert_file` and `tls_key_file` to enable
-`STARTTLS` on `smtp_listen` and `imap_listen`, and to enable implicit TLS on
-`smtp_tls_listen` and `imap_tls_listen`. The cleartext SMTP listener is
-configured with `smtp_cleartext_listen`.
+exposing standard ports. Configure one or more certificate pairs in `server_certs:` to
+enable `STARTTLS` on `smtp_listen` and `imap_listen`, and implicit TLS on
+`smtp_tls_listen` and `imap_tls_listen`. MyMail chooses among certificates by
+SNI and uses the first `server_certs:` entry as the default. The legacy
+`tls_cert_file`/`tls_key_file` pair remains supported but is deprecated; when
+set, it remains the primary default, so migrate it into the first `server_certs:` entry.
+The cleartext SMTP listener is configured with `smtp_cleartext_listen`.
 The checked-in `config.example.yaml` demonstrates STARTTLS with certificate
 paths under `/etc/mymail`; install those files before starting the service,
 because the SMTP listeners require a certificate and key. For split deployments,
@@ -266,8 +269,9 @@ required to authenticate the connecting split peer's client certificate. Use a
 CA that signs the local side's certificate; configure the same CA on the local
 side when it is needed to verify a privately signed remote certificate.
 Configure `split_tls_cert_file` and `split_tls_key_file` to use a dedicated
-certificate pair on the split link; otherwise MyMail reuses `tls_cert_file` and
-`tls_key_file`. The split pair acts as a client certificate on a local instance
+certificate pair on the split link; otherwise MyMail reuses the first
+configured SMTP TLS pair (`server_certs:` entry, or the deprecated file pair when set).
+The split pair acts as a client certificate on a local instance
 and a server certificate on a remote instance, so a bidirectional instance
 needs both EKUs or no EKU restriction.
 In a remote-only split deployment (`split_listen` without `split_connect`), do
@@ -284,16 +288,18 @@ to the remote's IP: the TCP connection uses that address while TLS still
 verifies the hostname from `split_connect`. `split_ignore_server_name: true` is
 a weaker alternative because it skips hostname verification while retaining
 CA-chain verification; if used, pair it with a private `split_ca_cert_file`.
-A remote-only instance does not need `tls_cert_file` or `tls_key_file`: each
-time the local connects, it reads its own `tls_cert_file` and `tls_key_file` and
-sends them over the verified split link, and the remote serves that certificate
-on its SMTP listeners. Certificates are therefore renewed only on the local and
+A remote-only instance does not need local SMTP certificates configured: each
+time the local connects, it reads and sends all configured SMTP certificate
+pairs over the verified split link. The remote serves all received certificates
+on its SMTP listeners, choosing by SNI; the first pair is the fallback when no
+certificate matches. Certificates are therefore renewed only on the local and
 reach the remote on the next reconnect. The remote still needs its own
 `split_tls_cert_file` and `split_tls_key_file` for the split listener, because
 that certificate is required before the link exists; issue it from your private
 split CA and set `split_ca_cert_file` to that CA on the local. The local does not
-send its key when `split_insecure_skip_verify` is enabled. A `tls_cert_file`
-configured on the remote is served until the local's certificate arrives.
+send its keys when `split_insecure_skip_verify` is enabled. Certificates
+configured on the remote with `server_certs:` (or the deprecated file pair) are served
+until the local's first certificate update arrives.
 The local and remote must run the same MyMail version (the `-version` output).
 The split handshake exchanges both versions; on a mismatch, both instances log
 an error showing `local_version` and `remote_version`, and the remote closes the
@@ -407,11 +413,15 @@ discard decisions already stop processing. Plugin messages expose both the
 full envelope `Recipients` list and the current mailbox's `Recipient` address.
 
 `smtp_listen` always requires `STARTTLS` before authentication or submission.
-`tls_cert_file` and `tls_key_file` are required for that listener and enable
-`STARTTLS` on the IMAP `imap_listen` endpoint. Set `smtp_tls_listen` to add an
-implicit-TLS SMTP endpoint, normally `0.0.0.0:465`; `imap_tls_listen` adds an
-implicit-TLS IMAP endpoint. These TLS listeners also require both certificate
-files. TLS certificate and key paths may use environment variables. Set
+Configure at least one pair in `server_certs:` to enable TLS on SMTP and IMAP listeners;
+the legacy `tls_cert_file` and `tls_key_file` fields remain accepted for
+compatibility but are deprecated. Move that pair to the first `server_certs:` entry when
+migrating. Set `smtp_tls_listen` to add an implicit-TLS SMTP endpoint, normally
+`0.0.0.0:465`; `imap_tls_listen` adds an implicit-TLS IMAP endpoint. The `server_certs:`
+setting is a list of objects with `cert` and `key` file paths; every configured
+pair is served by SMTP and IMAP listeners, selected by the client's SNI name.
+The first entry is the default when the deprecated pair is not configured. TLS
+certificate and key paths may use environment variables. Set
 `imap_require_starttls: true` to require STARTTLS before IMAP authentication.
 The example configuration
 enables both settings.

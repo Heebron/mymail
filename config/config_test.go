@@ -21,6 +21,8 @@ func TestLoadYAML(t *testing.T) {
 	t.Setenv("MYMAIL_SPLIT_CERT", "/etc/mymail/split.crt")
 	t.Setenv("MYMAIL_SPLIT_KEY", "/etc/mymail/split.key")
 	t.Setenv("MYMAIL_SPLIT_IP", "192.0.2.23")
+	t.Setenv("MYMAIL_EXTRA_TLS_CERT", "/etc/mymail/extra.crt")
+	t.Setenv("MYMAIL_EXTRA_TLS_KEY", "/etc/mymail/extra.key")
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	contents := []byte(`smtp_listen: 127.0.0.1:2525
 smtp_cleartext_listen: 127.0.0.1:25
@@ -30,6 +32,9 @@ imap_tls_listen: 127.0.0.1:1993
 imap_require_starttls: true
 tls_cert_file: /etc/mymail/tls.crt
 tls_key_file: /etc/mymail/tls.key
+server_certs:
+  - cert: ${MYMAIL_EXTRA_TLS_CERT}
+    key: ${MYMAIL_EXTRA_TLS_KEY}
 split_tls_cert_file: ${MYMAIL_SPLIT_CERT}
 split_tls_key_file: ${MYMAIL_SPLIT_KEY}
 split_connect_ip: ${MYMAIL_SPLIT_IP}
@@ -74,6 +79,9 @@ users:
 	if got.TLSCertFile != "/etc/mymail/tls.crt" || got.TLSKeyFile != "/etc/mymail/tls.key" {
 		t.Fatalf("TLS certificate files = %#v", got)
 	}
+	if len(got.ServerCerts) != 1 || got.ServerCerts[0].Cert != "/etc/mymail/extra.crt" || got.ServerCerts[0].Key != "/etc/mymail/extra.key" {
+		t.Fatalf("additional TLS certificate files = %#v", got.ServerCerts)
+	}
 	if got.SplitTLSCertFile != "/etc/mymail/split.crt" || got.SplitTLSKeyFile != "/etc/mymail/split.key" {
 		t.Fatalf("split TLS certificate files = %q, %q", got.SplitTLSCertFile, got.SplitTLSKeyFile)
 	}
@@ -103,6 +111,48 @@ users:
 	}
 	if mailbox, ok := got.Resolve("alias@example.test"); !ok || mailbox != "alice@example.test" {
 		t.Fatalf("Resolve() for alias = %q, %t", mailbox, ok)
+	}
+}
+
+func TestValidateTLSEntriesCanSatisfySMTPListener(t *testing.T) {
+	cfg := Defaults()
+	cfg.Users["user@example.test"] = User{Password: "secret"}
+	cfg.ServerCerts = []TLSCertificate{{Cert: "extra.crt", Key: "extra.key"}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() with only server_certs entries = %v, want success", err)
+	}
+}
+
+func TestValidateRejectsIncompleteTLSEntry(t *testing.T) {
+	cfg := Defaults()
+	cfg.ServerCerts = []TLSCertificate{{Cert: "extra.crt"}}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "server_certs[0] requires both cert and key") {
+		t.Fatalf("Validate() error = %v, want incomplete server_certs[0] rejection", err)
+	}
+}
+
+func TestTLSCertificateFilesReturnsPrimaryFirst(t *testing.T) {
+	cfg := Config{
+		TLSCertFile: "primary.crt",
+		TLSKeyFile:  "primary.key",
+		ServerCerts: []TLSCertificate{
+			{Cert: "extra-one.crt", Key: "extra-one.key"},
+			{Cert: "extra-two.crt", Key: "extra-two.key"},
+		},
+	}
+	want := []TLSCertificate{
+		{Cert: "primary.crt", Key: "primary.key"},
+		{Cert: "extra-one.crt", Key: "extra-one.key"},
+		{Cert: "extra-two.crt", Key: "extra-two.key"},
+	}
+	got := cfg.TLSCertificateFiles()
+	if len(got) != len(want) {
+		t.Fatalf("TLSCertificateFiles() = %#v, want %#v", got, want)
+	}
+	for index := range want {
+		if got[index] != want[index] {
+			t.Errorf("TLSCertificateFiles()[%d] = %#v, want %#v", index, got[index], want[index])
+		}
 	}
 }
 
@@ -150,8 +200,11 @@ func TestSplitExampleConfigsLoad(t *testing.T) {
 	if len(local.Users) == 0 || local.Users["user@example.test"].PasswordHash != string(passwordHash) {
 		t.Fatalf("local example user/password hash not loaded: %#v", local.Users)
 	}
-	if local.TLSCertFile == "" || local.TLSKeyFile == "" || local.SplitCACertFile == "" {
-		t.Fatalf("local example must configure the public TLS pair and the split CA: %#v", local)
+	if len(local.ServerCerts) == 0 || local.SplitCACertFile == "" {
+		t.Fatalf("local example must configure public server_certs entries and the split CA: %#v", local)
+	}
+	if local.TLSCertFile != "" || local.TLSKeyFile != "" {
+		t.Fatalf("local example should use server_certs entries instead of deprecated TLS fields: %#v", local)
 	}
 
 	remote, err := Load(filepath.Join("..", "config-split-remote.yaml"))
@@ -196,7 +249,7 @@ func TestValidateRemoteOnlyDoesNotRequirePublicTLSCertificate(t *testing.T) {
 
 	cfg = remote()
 	cfg.TLSCertFile = "tls.crt"
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "tls_cert_file and tls_key_file must be configured together") {
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "tls_cert_file and tls_key_file must be configured together (deprecated; use server_certs)") {
 		t.Fatalf("Validate() remote with tls_cert_file only error = %v, want pairing error", err)
 	}
 
@@ -220,8 +273,8 @@ func TestValidateSplitLocalStillRequiresPublicTLSCertificate(t *testing.T) {
 		SplitTLSKeyFile:  "split-client.key",
 		Users:            map[string]User{"user@example.test": {Password: "example-password"}},
 	}
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "smtp_listen requires tls_cert_file and tls_key_file") {
-		t.Fatalf("Validate() local without tls_cert_file error = %v, want TLS requirement", err)
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "smtp_listen requires at least one server_certs entry") {
+		t.Fatalf("Validate() local without tls_cert_file error = %v, want server_certs requirement", err)
 	}
 }
 
@@ -322,9 +375,38 @@ func TestSplitCertificateFilesUsesConfiguredPairOrMainPair(t *testing.T) {
 	}
 }
 
+func TestSplitCertificateFilesFallsBackToFirstTLSEntry(t *testing.T) {
+	cfg := Config{ServerCerts: []TLSCertificate{
+		{Cert: "first.crt", Key: "first.key"},
+		{Cert: "second.crt", Key: "second.key"},
+	}}
+	if certFile, keyFile := cfg.SplitCertificateFiles(); certFile != "first.crt" || keyFile != "first.key" {
+		t.Fatalf("SplitCertificateFiles() fallback = %q, %q, want first server_certs entry", certFile, keyFile)
+	}
+}
+
+func TestUsesDeprecatedTLSFiles(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		cfg  Config
+		want bool
+	}{
+		{name: "unset"},
+		{name: "server_certs entries only", cfg: Config{ServerCerts: []TLSCertificate{{Cert: "extra.crt", Key: "extra.key"}}}},
+		{name: "certificate set", cfg: Config{TLSCertFile: "primary.crt"}, want: true},
+		{name: "key set", cfg: Config{TLSKeyFile: "primary.key"}, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cfg.UsesDeprecatedTLSFiles(); got != tt.want {
+				t.Errorf("UsesDeprecatedTLSFiles() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestValidateSplitConfigSplitTLSCertificatePair(t *testing.T) {
 	cfg := Config{SplitConnect: "remote.example.test:1783"}
-	if err := validateSplitConfig(&cfg); err == nil || !strings.Contains(err.Error(), "split mode requires split_tls_cert_file and split_tls_key_file, or tls_cert_file and tls_key_file") {
+	if err := validateSplitConfig(&cfg); err == nil || !strings.Contains(err.Error(), "split mode requires split_tls_cert_file and split_tls_key_file, or a server_certs entry") {
 		t.Fatalf("validateSplitConfig() error = %v, want split TLS certificate requirement", err)
 	}
 
@@ -353,6 +435,16 @@ func TestValidateSplitConfigSplitTLSCertificatePair(t *testing.T) {
 	cfg.TLSKeyFile = ""
 	if err := validateSplitConfig(&cfg); err != nil {
 		t.Fatalf("validateSplitConfig() with split pair only error = %v, want success", err)
+	}
+}
+
+func TestValidateSplitConfigWithTLSEntry(t *testing.T) {
+	cfg := Config{
+		SplitConnect: "remote.example.test:1783",
+		ServerCerts:  []TLSCertificate{{Cert: "primary.crt", Key: "primary.key"}},
+	}
+	if err := validateSplitConfig(&cfg); err != nil {
+		t.Fatalf("validateSplitConfig() with server_certs entry error = %v, want success", err)
 	}
 }
 
@@ -1050,7 +1142,7 @@ func TestValidateSMTPListenRequiresTLSFiles(t *testing.T) {
 		Hostname:    "mail.example.test",
 		Users:       map[string]User{"alice@example.test": {Password: "secret"}},
 	}
-	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "smtp_listen requires tls_cert_file and tls_key_file") {
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "smtp_listen requires at least one server_certs entry") {
 		t.Fatalf("Validate() error = %v, want smtp_listen TLS requirement", err)
 	}
 }
@@ -1064,14 +1156,18 @@ func TestValidateIMAPRequireSTARTTLSRequiresTLSFiles(t *testing.T) {
 		Hostname:            "mail.example.test",
 		Users:               map[string]User{"alice@example.test": {Password: "secret"}},
 	}
-	if err := config.Validate(); err == nil {
-		t.Fatal("Validate() succeeded without TLS certificate files")
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "imap TLS requires at least one server_certs entry") {
+		t.Fatalf("Validate() error = %v, want IMAP TLS requirement", err)
 	}
 }
 
 func TestValidateSMTPTLSListenRequiresTLSFiles(t *testing.T) {
-	config := Config{SMTPTLSListen: "127.0.0.1:2465"}
-	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "smtp_tls_listen requires tls_cert_file and tls_key_file") {
+	config := Config{
+		SMTPListen:    "127.0.0.1:2525",
+		IMAPListen:    "127.0.0.1:1143",
+		SMTPTLSListen: "127.0.0.1:2465",
+	}
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "smtp_tls_listen requires at least one server_certs entry") {
 		t.Fatalf("Validate() error = %v, want smtp_tls_listen TLS requirement", err)
 	}
 }

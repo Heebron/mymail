@@ -43,6 +43,9 @@
 //	TypeSenderCheck (0x06) — the remote asks the local to check sender ownership.
 //	Payload: [4 byte streamID][4 byte usernameLen][username bytes][4 byte addressLen][address bytes]
 //
+//	TypeTLSCertificatesDone (0x07) — the local finished sending its certificate set.
+//	Payload: [4 byte streamID]
+//
 //	TypeAck (0x10) — positive acknowledgement for a delivered frame.
 //	Payload: [4 byte streamID]
 //
@@ -73,15 +76,16 @@ const ProtocolMagic = 0xABBA
 
 // Frame types exchanged over the split TLS link.
 const (
-	TypeHandshake      byte = 0x00
-	TypeSendMail       byte = 0x01
-	TypeMailboxList    byte = 0x02
-	TypeSubmitMail     byte = 0x03
-	TypeAuth           byte = 0x04
-	TypeTLSCertificate byte = 0x05
-	TypeSenderCheck    byte = 0x06
-	TypeAck            byte = 0x10
-	TypeErr            byte = 0x11
+	TypeHandshake           byte = 0x00
+	TypeSendMail            byte = 0x01
+	TypeMailboxList         byte = 0x02
+	TypeSubmitMail          byte = 0x03
+	TypeAuth                byte = 0x04
+	TypeTLSCertificate      byte = 0x05
+	TypeSenderCheck         byte = 0x06
+	TypeTLSCertificatesDone byte = 0x07
+	TypeAck                 byte = 0x10
+	TypeErr                 byte = 0x11
 )
 
 // ErrAuthRejected reports that the local side rejected SMTP credentials.
@@ -131,6 +135,8 @@ type link struct {
 	onMailboxList func(addresses []string)
 	// onTLSCertificate receives a TLS certificate sent by the local peer.
 	onTLSCertificate func(certPEM, keyPEM []byte) error
+	// onTLSCertificatesDone marks the end of a set of TLS certificates.
+	onTLSCertificatesDone func()
 
 	// done is closed when the reader loop exits.
 	done chan struct{}
@@ -151,20 +157,22 @@ func newLink(c net.Conn, log *slog.Logger, reader *bufio.Reader, writer *bufio.W
 	checkSender func(ctx context.Context, username, address string) (bool, error),
 	onMailboxList func(addresses []string),
 	onTLSCertificate func(certPEM, keyPEM []byte) error,
+	onTLSCertificatesDone func(),
 ) *link {
 	l := &link{
-		c:                c,
-		log:              log,
-		reader:           reader,
-		writer:           writer,
-		pending:          make(map[uint32]chan response),
-		deliver:          deliver,
-		submit:           submit,
-		authenticate:     authenticate,
-		checkSender:      checkSender,
-		onMailboxList:    onMailboxList,
-		onTLSCertificate: onTLSCertificate,
-		done:             make(chan struct{}),
+		c:                     c,
+		log:                   log,
+		reader:                reader,
+		writer:                writer,
+		pending:               make(map[uint32]chan response),
+		deliver:               deliver,
+		submit:                submit,
+		authenticate:          authenticate,
+		checkSender:           checkSender,
+		onMailboxList:         onMailboxList,
+		onTLSCertificate:      onTLSCertificate,
+		onTLSCertificatesDone: onTLSCertificatesDone,
+		done:                  make(chan struct{}),
 	}
 	l.nextStreamID.Store(1)
 	return l
@@ -249,6 +257,14 @@ func (l *link) readLoop() {
 				continue
 			}
 			go l.handleTLSCertificate(streamID, certPEM, keyPEM)
+		case TypeTLSCertificatesDone:
+			streamID, err := parseTLSCertificatesDoneStreamID(frameData)
+			if err != nil {
+				l.log.Warn("split malformed TLS certificate set completion", "error", err)
+				go l.writeErr(streamID, "malformed TLS certificate set completion")
+				continue
+			}
+			go l.handleTLSCertificatesDone(streamID)
 		case TypeAck:
 			streamID := parseStreamIDFromAck(frameData)
 			l.respondPending(streamID, response{ok: true})
@@ -370,6 +386,18 @@ func (l *link) handleTLSCertificate(streamID uint32, certPEM, keyPEM []byte) {
 		return
 	}
 	l.log.Info("split TLS certificate accepted", "stream", streamID, "certificate_bytes", len(certPEM))
+	l.writeAck(streamID)
+}
+
+func (l *link) handleTLSCertificatesDone(streamID uint32) {
+	if l.onTLSCertificate == nil {
+		l.writeErr(streamID, "peer does not accept TLS certificates")
+		return
+	}
+	if l.onTLSCertificatesDone != nil {
+		l.onTLSCertificatesDone()
+	}
+	l.log.Info("split TLS certificate set complete", "stream", streamID)
 	l.writeAck(streamID)
 }
 
@@ -608,6 +636,10 @@ type Server struct {
 	// OnTLSCertificate validates and installs the SMTP certificate received from
 	// the local peer. It is optional; when nil, certificate updates are rejected.
 	OnTLSCertificate func(certPEM, keyPEM []byte) error
+
+	// OnTLSCertificatesDone is called when the local peer finishes sending its
+	// certificate set.
+	OnTLSCertificatesDone func()
 
 	// OnConnected is called when a peer connection completes its handshake
 	// successfully. Only one peer can be connected at a time; a newly
@@ -851,7 +883,7 @@ func (s *Server) handleConn(c net.Conn) {
 	s.Logger.Info("split handshake completed", "remote", remote, "version", displayVersion(s.Version))
 
 	// Create the multiplexed link wrapper and start the reader loop.
-	ln := newLink(c, s.Logger, reader, writer, s.Deliver, nil, nil, nil, s.OnMailboxList, s.OnTLSCertificate)
+	ln := newLink(c, s.Logger, reader, writer, s.Deliver, nil, nil, nil, s.OnMailboxList, s.OnTLSCertificate, s.OnTLSCertificatesDone)
 	s.activeMu.Lock()
 	previous := s.active
 	s.active = c
@@ -1006,6 +1038,28 @@ func (c *Client) SendTLSCertificate(certPEM, keyPEM []byte) error {
 		return err
 	}
 	c.Logger.Info("split TLS certificate sent", "certificate_bytes", len(certPEM))
+	return nil
+}
+
+// SendTLSCertificatesDone tells the remote that the local SMTP certificate set
+// has been sent over the mutually authenticated split TLS link.
+func (c *Client) SendTLSCertificatesDone() error {
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
+	ln := c.getClientLink()
+	if ln == nil {
+		return errors.New("no active split connection")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	streamID, err := ln.request(ctx, TypeTLSCertificatesDone, "TLSCertificatesDone", func(streamID uint32) []byte {
+		return marshalTLSCertificatesDoneWithStreamID(streamID)
+	}, nil)
+	if err != nil {
+		return err
+	}
+	c.Logger.Info("split TLS certificate set completion sent", "stream", streamID)
 	return nil
 }
 
@@ -1196,7 +1250,7 @@ func (c *Client) dialAndHandshake(ctx context.Context) (net.Conn, *link, error) 
 	}
 
 	// Create the multiplexed link wrapper and start the reader loop.
-	ln := newLink(conn, c.Logger, reader, writer, c.Deliver, c.Submit, c.Authenticate, c.CheckSender, nil, nil)
+	ln := newLink(conn, c.Logger, reader, writer, c.Deliver, c.Submit, c.Authenticate, c.CheckSender, nil, nil, nil)
 	ln.start()
 
 	return conn, ln, nil
@@ -1395,6 +1449,23 @@ func parseTLSCertificateWithStreamID(data []byte) (uint32, []byte, []byte, error
 		return streamID, nil, nil, errors.New("certificate and private key must not be empty")
 	}
 	return streamID, certPEM, keyPEM, nil
+}
+
+func marshalTLSCertificatesDoneWithStreamID(streamID uint32) []byte {
+	data := make([]byte, 4)
+	binary.BigEndian.PutUint32(data, streamID)
+	return data
+}
+
+func parseTLSCertificatesDoneStreamID(data []byte) (uint32, error) {
+	if len(data) < 4 {
+		return 0, errors.New("read streamID: unexpected EOF")
+	}
+	streamID := binary.BigEndian.Uint32(data)
+	if len(data) != 4 {
+		return streamID, errors.New("unexpected trailing TLS certificate set completion data")
+	}
+	return streamID, nil
 }
 
 func writeBytes(buf *bytes.Buffer, data []byte) {

@@ -45,9 +45,13 @@ were not present or proposed patches that did not match the implementation.
   version control. The example configuration uses environment-variable
   placeholders; generate hashes with `mymail-password` as described in
   [`CMD_MYMAIL-PASSWORD.md`](CMD_MYMAIL-PASSWORD.md).
-- Configure `tls_cert_file` and `tls_key_file` for SMTP TLS. Use port `587` or
-  `465` for authenticated submission; port `25` is for inbound SMTP and will
-  not accept AUTH until STARTTLS succeeds.
+ - Configure one or more `server_certs:` cert/key pairs for SMTP and IMAP TLS. The first
+  entry is the default certificate and split TLS fallback unless a dedicated
+  split pair is configured. A configured legacy primary pair takes precedence;
+  `tls_cert_file` and `tls_key_file` remain supported for compatibility but are
+   deprecated, so move that pair into the first `server_certs:` entry. Use port
+  `587` or `465` for authenticated submission; port `25` is for inbound SMTP
+  and will not accept AUTH until STARTTLS succeeds.
 - For split deployments, configure `split_ca_cert_file` on every split listener
   and use certificates issued by that CA for split clients. Avoid
   `split_insecure_skip_verify` except for controlled diagnostics. Keep the
@@ -64,11 +68,11 @@ were not present or proposed patches that did not match the implementation.
   pair instead of reusing the public SMTP/IMAP certificate. In bidirectional
   mode that certificate must support both client and server authentication, or
   omit EKU restrictions.
-  The local sends its public `tls_cert_file` and private `tls_key_file` to the
-  remote after each split connection, so a remote-only instance needs no copy
-  of the public SMTP certificate or its private key on disk. The key is sent
-  only over the mutually authenticated split link, never when
-  `split_insecure_skip_verify` is enabled, and the remote holds it in memory
+  The local sends all configured public SMTP certificate pairs to the remote
+  after each split connection, so a remote-only instance needs no copy of the
+  certificates or their private keys on disk. The keys are sent only over the
+  mutually authenticated split link, never when
+  `split_insecure_skip_verify` is enabled, and the remote holds them in memory
   only. The remote checks that the received key matches the certificate and
   that the certificate is currently valid, and warns when it does not cover
   `hostname`. Anyone who controls the remote host can read that key, but such
@@ -103,7 +107,8 @@ were not present or proposed patches that did not match the implementation.
 - The example health endpoint binds to `0.0.0.0:8080`; deployments should
   change that if public health checks are not intended.
 - Direct MX delivery has no durable outbound queue or retry store.
-- A remote-only instance without its own `tls_cert_file` has no SMTP
+ - A remote-only instance without its own `server_certs:` entries or deprecated TLS file
+  pair has no SMTP
   certificate after it restarts until the local reconnects. During that time
   port 465 handshakes fail, port 587 cannot accept submissions, and port 25
   accepts inbound mail only in plaintext.

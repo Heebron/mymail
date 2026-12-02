@@ -11,10 +11,10 @@
 # forwarded to the local for spam/ham training.
 #
 # The remote also needs no public SMTP certificate: after connecting, the local
-# sends its tls_cert_file/tls_key_file pair over the verified split link, and
-# the remote serves it on ports 25, 465, and 587. The pair is held in memory
-# only. Until it arrives (for example right after the remote restarts), port
-# 465 handshakes fail and STARTTLS is not offered on 25 or 587.
+# sends all configured certificate pairs over the verified split link. The
+# remote serves them by SNI on ports 25, 465, and 587; received certificates
+# are held in memory only. Until they arrive (for example right after the remote
+# restarts), port 465 handshakes fail and STARTTLS is not offered on 25 or 587.
 #
 # Run the same MyMail version as the local. The split handshake compares the
 # versions; on a mismatch both instances log an error with local_version and
@@ -29,7 +29,13 @@ smtp_listen: 0.0.0.0:587
 smtp_cleartext_listen: 0.0.0.0:25
 smtp_tls_listen: 0.0.0.0:465
 
-# Optional: a locally stored public certificate used until the local sends one.
+# Optional: locally stored public certificates used until the local sends its
+# first certificate set. The first server_certs: entry is the default, with more entries
+# selected by SNI.
+# server_certs:
+#   - cert: /etc/letsencrypt/live/smtp.remote.example.test/fullchain.pem
+#     key: /etc/letsencrypt/live/smtp.remote.example.test/privkey.pem
+# Deprecated compatibility fields:
 # tls_cert_file: /etc/letsencrypt/live/smtp.remote.example.test/fullchain.pem
 # tls_key_file: /etc/letsencrypt/live/smtp.remote.example.test/privkey.pem
 
@@ -44,7 +50,7 @@ split_ca_cert_file: /etc/mymail/split-ca.crt
 # The split listener needs its own certificate before the local can connect.
 # Issue it from your private split CA with the serverAuth extended key usage
 # and set split_ca_cert_file to that CA in the local config. Without this pair,
-# the split listener falls back to tls_cert_file/tls_key_file.
+# the split listener falls back to the first configured TLS certificate pair.
 split_tls_cert_file: /etc/mymail/split-server.crt
 split_tls_key_file: /etc/mymail/split-server.key
 

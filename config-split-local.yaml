@@ -16,12 +16,20 @@ imap_listen: 0.0.0.0:143
 imap_require_starttls: true
 imap_tls_listen: 0.0.0.0:993
 
-# Public SMTP/IMAP certificate. After each split connection the local also
-# sends this pair to the remote, which serves it on its SMTP listeners, so
-# certificate renewal happens only here. The files are re-read on every
-# reconnect. Nothing is sent when split_insecure_skip_verify is enabled.
-tls_cert_file: /etc/mymail/tls.crt
-tls_key_file: /etc/mymail/tls.key
+# Public SMTP/IMAP certificate pairs. The first server_certs: entry is the default and
+# split TLS fallback unless a dedicated split pair is configured. After each
+# split connection the local sends every pair to the remote, which serves them
+# by SNI. Files are re-read on reconnect. Nothing is sent when
+# split_insecure_skip_verify is enabled.
+server_certs:
+  - cert: /etc/mymail/tls.crt
+    key: /etc/mymail/tls.key
+# Optional additional domains, also forwarded to the remote:
+#   - cert: /etc/mymail/other-domain.crt
+#     key: /etc/mymail/other-domain.key
+# Deprecated compatibility fields; move this pair into the first server_certs: entry:
+# tls_cert_file: /etc/mymail/tls.crt
+# tls_key_file: /etc/mymail/tls.key
 maildir_root: /var/lib/mymail/users
 hostname: mail.example.test
 health_listen: 127.0.0.1:8080
@@ -78,5 +86,5 @@ split_tls_key_file: /etc/mymail/split-client.key
 # authenticates this local client's certificate.
 split_ca_cert_file: /etc/mymail/split-ca.crt
 # Do not use this as a substitute for trusting the split CA. When enabled, the
-# public tls_cert_file pair is not sent to the unverified remote.
+# public TLS certificate pairs are not sent to the unverified remote.
 # split_insecure_skip_verify: false

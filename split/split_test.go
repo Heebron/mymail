@@ -67,7 +67,7 @@ func TestSplitLinkIgnoresDuplicateHandshakeFrame(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	local, peer := net.Pipe()
 	defer local.Close()
-	ln := newLink(local, logger, bufio.NewReader(local), bufio.NewWriter(local), nil, nil, nil, nil, nil, nil)
+	ln := newLink(local, logger, bufio.NewReader(local), bufio.NewWriter(local), nil, nil, nil, nil, nil, nil, nil)
 	ln.start()
 
 	peerWriter := bufio.NewWriter(peer)
@@ -98,10 +98,20 @@ func TestSplitLinkIgnoresDuplicateHandshakeFrame(t *testing.T) {
 func TestSplitClientSendsTLSCertificate(t *testing.T) {
 	type receivedCertificate struct{ cert, key []byte }
 	received := make(chan receivedCertificate, 1)
+	certificateConsumed := make(chan struct{})
+	completion := make(chan bool, 1)
 	_, client := startConfiguredTestSplitPair(t, func(context.Context, SendRequest) error { return nil }, nil, nil, nil, nil, func(server *Server) {
 		server.OnTLSCertificate = func(certPEM, keyPEM []byte) error {
 			received <- receivedCertificate{cert: certPEM, key: keyPEM}
 			return nil
+		}
+		server.OnTLSCertificatesDone = func() {
+			select {
+			case <-certificateConsumed:
+				completion <- true
+			default:
+				completion <- false
+			}
 		}
 	})
 
@@ -117,6 +127,18 @@ func TestSplitClientSendsTLSCertificate(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("server did not receive the TLS certificate")
+	}
+	close(certificateConsumed)
+	if err := client.SendTLSCertificatesDone(); err != nil {
+		t.Fatalf("SendTLSCertificatesDone() error = %v", err)
+	}
+	select {
+	case afterCertificate := <-completion:
+		if !afterCertificate {
+			t.Fatal("server completed the certificate set before the certificate was received")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not receive the certificate set completion")
 	}
 }
 
@@ -137,6 +159,33 @@ func TestSplitServerWithoutTLSCertificateHandlerRejectsCertificate(t *testing.T)
 	err := client.SendTLSCertificate([]byte("certificate"), []byte("key"))
 	if err == nil || !strings.Contains(err.Error(), "peer does not accept TLS certificates") {
 		t.Fatalf("SendTLSCertificate() error = %v, want unsupported-peer error", err)
+	}
+}
+
+func TestSplitServerWithoutTLSCertificateHandlerRejectsCompletion(t *testing.T) {
+	_, client := startTestSplitPair(t, func(context.Context, SendRequest) error { return nil }, nil)
+	err := client.SendTLSCertificatesDone()
+	if err == nil || !strings.Contains(err.Error(), "peer does not accept TLS certificates") {
+		t.Fatalf("SendTLSCertificatesDone() error = %v, want unsupported-peer error", err)
+	}
+}
+
+func TestParseTLSCertificatesDoneStreamID(t *testing.T) {
+	payload := marshalTLSCertificatesDoneWithStreamID(7)
+	streamID, err := parseTLSCertificatesDoneStreamID(payload)
+	if err != nil || streamID != 7 {
+		t.Fatalf("parseTLSCertificatesDoneStreamID(valid) = %d, %v; want 7, nil", streamID, err)
+	}
+
+	for name, malformed := range map[string][]byte{
+		"short":    payload[:3],
+		"trailing": append(append([]byte(nil), payload...), 0),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := parseTLSCertificatesDoneStreamID(malformed); err == nil {
+				t.Fatal("parseTLSCertificatesDoneStreamID() succeeded for malformed payload")
+			}
+		})
 	}
 }
 

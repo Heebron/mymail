@@ -9,10 +9,19 @@ smtp_cleartext_listen: 0.0.0.0:25
 smtp_tls_listen: 0.0.0.0:465
 imap_listen: 0.0.0.0:1143
 health_listen: 0.0.0.0:8080
-# Certificate files enable STARTTLS on smtp_listen and imap_listen, and TLS on
-# smtp_tls_listen and imap_tls_listen.
-tls_cert_file: /etc/mymail/tls.crt
-tls_key_file: /etc/mymail/tls.key
+# Certificate pairs enable STARTTLS and implicit TLS on SMTP and IMAP listeners.
+# Pairs are selected by SNI; the first entry is the default certificate.
+server_certs:
+  - cert: /etc/mymail/tls.crt
+    key: /etc/mymail/tls.key
+# Add more cert/key objects for additional domains. The old pair below is
+# deprecated; move it into the first server_certs: entry instead of configuring both.
+# server_certs:
+#   - cert: /etc/mymail/other-domain.crt
+#     key: /etc/mymail/other-domain.key
+# Deprecated compatibility fields:
+# tls_cert_file: /etc/mymail/tls.crt
+# tls_key_file: /etc/mymail/tls.key
 # Require STARTTLS before IMAP authentication.
 imap_require_starttls: true
 # IMAP may additionally use an implicit TLS listener.
