@@ -61,8 +61,11 @@ users:
 ```
 
 An `aliases` entry routes mail to an existing mailbox but does not create a
-separate login account. Unknown recipients at configured local or alias domains
-are rejected; authenticated users may relay to external domains.
+separate login account. Aliases are for delivery only: authenticated users must
+send with their primary login address in `MAIL FROM` and the message `From`
+header. DKIM signing therefore uses the signer for that primary address's
+domain, not the alias domain. Unknown recipients at configured local or alias
+domains are rejected; authenticated users may relay to external domains.
 
 ## 3. Configure TLS and public listeners
 

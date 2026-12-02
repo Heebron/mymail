@@ -645,28 +645,28 @@ func (c *Config) Resolve(username string) (string, bool) {
 	return "", false
 }
 
-// SenderAllowed reports whether address resolves to the same mailbox as the
-// authenticated username. Local-part-only aliases are accepted only on a
-// configured local domain.
+// SenderAllowed reports whether address is the primary address of the
+// authenticated username. Aliases and spam-/ham-prefixed addresses are not
+// accepted as sender addresses. A username without a domain may send using the
+// configured hostname as its domain.
 func (c *Config) SenderAllowed(username, address string) bool {
-	userMailbox, ok := c.Resolve(username)
-	if !ok {
+	if _, ok := c.findUser(username); !ok {
 		return false
 	}
 	parsed, err := mail.ParseAddress(strings.TrimSpace(address))
 	if err != nil {
 		return false
 	}
-	address = parsed.Address
-	if mailbox, ok := c.Resolve(address); ok {
-		return mailbox == userMailbox
+
+	primaryAddress := strings.ToLower(strings.TrimSpace(username))
+	if !strings.Contains(primaryAddress, "@") {
+		domain := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(c.Hostname)), ".")
+		if domain == "" {
+			return false
+		}
+		primaryAddress += "@" + domain
 	}
-	localPart, domain, ok := strings.Cut(address, "@")
-	if !ok || localPart == "" || !c.IsLocalDomain(domain) {
-		return false
-	}
-	mailbox, ok := c.Resolve(localPart)
-	return ok && mailbox == userMailbox
+	return strings.ToLower(strings.TrimSpace(parsed.Address)) == primaryAddress
 }
 
 func (c *Config) resolveDirect(username string) (string, bool) {

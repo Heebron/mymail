@@ -30,10 +30,13 @@ were not present or proposed patches that did not match the implementation.
   performs a dummy bcrypt comparison. These measures are not a guarantee of
   identical timing for every configured password format or bcrypt cost.
 - **Authenticated SMTP sender ownership:** authenticated `MAIL FROM` addresses
-  and every message `From` address must resolve to the user's mailbox, including
-  configured aliases and local-domain aliases. A null reverse-path is allowed;
-  the message `From` header is still checked. In split mode the remote asks the
-  local side to verify ownership over the authenticated split link.
+  and every message `From` address must match the user's primary login address;
+  aliases are for delivery only and cannot be used to send. A username without
+  a domain may send as that username at the configured hostname. A null
+  reverse-path is allowed; the message `From` header is still checked. In split
+  mode the remote asks the local side to verify ownership over the authenticated
+  split link. Since DKIM signing uses the `From` domain, mail is signed using
+  the signer configured for the primary login address, not an alias domain.
 - **Session and input limits:** SMTP and IMAP reject a second authentication on
   an authenticated connection. SMTP command/authentication lines are capped at
   16 KiB and DATA messages at 50 MiB; IMAP lines are capped at 8 KiB before

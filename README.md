@@ -243,9 +243,11 @@ prevents the server from operating as an open relay.
 addresses (for example `alice@example.test`) and are used as login IDs. If
 `mailbox` is omitted, it defaults to the full email address; otherwise it is
 the directory name below `maildir_root` and must not contain path separators.
-A user's optional `aliases` list routes additional recipient
-addresses to the same mailbox without creating separate login accounts. For
-example:
+A user's optional `aliases` list routes additional recipient addresses to the
+same mailbox without creating separate login accounts. Aliases are for delivery
+only: authenticated senders must use their primary login address in `MAIL FROM`
+and the message `From` header. DKIM signing is selected using that primary
+address's domain; sending as an alias is rejected. For example:
 
 ```yaml
 users:

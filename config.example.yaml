@@ -100,11 +100,11 @@ hostname: mail.example.test
 #       # the resolved mailbox name in the SPAMC User header for each delivery.
 #       timeout: 30s
 #       max_message_size: 10485760
-# Authenticated SMTP senders must use their own configured address or alias in
-# MAIL FROM and the message From header. Authenticated sessions may forward
-# recipients at other domains to their MX host. Authenticated submissions must
-# contain exactly one valid From header; multiple From addresses require one
-# valid Sender header.
+# Authenticated SMTP senders must use their primary user key (login ID) in MAIL
+# FROM and the message From header; aliases are for delivery only. DKIM signing
+# uses the primary address's From domain. Authenticated sessions may forward
+# recipients at other domains to their MX host. Submissions must contain exactly
+# one valid From header; multiple From addresses require one valid Sender header.
 # Note: Any configured user address or alias automatically supports 'spam-' and
 # 'ham-' prefixes for spam/ham training without requiring additional alias entries.
 users:

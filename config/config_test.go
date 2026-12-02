@@ -515,23 +515,54 @@ func TestSenderAllowedMatchesAuthenticatedMailbox(t *testing.T) {
 		},
 	}
 	tests := []struct {
+		name     string
+		username string
+		address  string
+		want     bool
+	}{
+		{name: "primary", username: "alice@example.test", address: "alice@example.test", want: true},
+		{name: "case variant", username: "alice@example.test", address: "ALICE@EXAMPLE.TEST", want: true},
+		{name: "display name", username: "alice@example.test", address: `Alice Example <alice@example.test>`, want: true},
+		{name: "case variant authenticated username", username: "ALICE@EXAMPLE.TEST", address: "alice@example.test", want: true},
+		{name: "alias", username: "alice@example.test", address: "ally@example.test"},
+		{name: "spam alias", username: "alice@example.test", address: "spam-ally@example.test"},
+		{name: "spam primary", username: "alice@example.test", address: "spam-alice@example.test"},
+		{name: "local-part alias", username: "alice@example.test", address: "ally@mail.example.test"},
+		{name: "other user", username: "alice@example.test", address: "bob@example.test"},
+		{name: "other user's alias", username: "alice@example.test", address: "bobby@example.test"},
+		{name: "external local-part alias", username: "alice@example.test", address: "ally@outside.test"},
+		{name: "unknown", username: "alice@example.test", address: "unknown@example.test"},
+		{name: "unknown authenticated user", username: "unknown@example.test", address: "unknown@example.test"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := cfg.SenderAllowed(test.username, test.address); got != test.want {
+				t.Errorf("SenderAllowed(%q) = %t, want %t", test.address, got, test.want)
+			}
+		})
+	}
+}
+
+func TestSenderAllowedForBareLoginUsesHostnameDomain(t *testing.T) {
+	cfg := Config{
+		Hostname: "mail.example.test",
+		Users: map[string]User{
+			"carol": {Mailbox: "carol", Aliases: []string{"carol-alias@example.test"}},
+		},
+	}
+	tests := []struct {
 		name    string
 		address string
 		want    bool
 	}{
-		{name: "primary", address: "alice@example.test", want: true},
-		{name: "case variant", address: "ALICE@EXAMPLE.TEST", want: true},
-		{name: "alias", address: "ally@example.test", want: true},
-		{name: "spam alias", address: "spam-ally@example.test", want: true},
-		{name: "local-part alias", address: "ally@mail.example.test", want: true},
-		{name: "other user", address: "bob@example.test"},
-		{name: "other user's alias", address: "bobby@example.test"},
-		{name: "external local-part alias", address: "ally@outside.test"},
-		{name: "unknown", address: "unknown@example.test"},
+		{name: "hostname domain", address: "carol@mail.example.test", want: true},
+		{name: "case variant", address: "CAROL@MAIL.EXAMPLE.TEST", want: true},
+		{name: "outside domain", address: "carol@outside.test"},
+		{name: "alias", address: "carol-alias@example.test"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := cfg.SenderAllowed("alice@example.test", test.address); got != test.want {
+			if got := cfg.SenderAllowed("CAROL", test.address); got != test.want {
 				t.Errorf("SenderAllowed(%q) = %t, want %t", test.address, got, test.want)
 			}
 		})
