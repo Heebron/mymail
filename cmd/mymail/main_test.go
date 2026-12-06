@@ -196,9 +196,12 @@ func TestResolveRemoteMailbox(t *testing.T) {
 		ok      bool
 	}{
 		{name: "exact address", address: "ken@thepratts.us", want: "ken@thepratts.us", ok: true},
+		{name: "exact address ignores case", address: "KEN@THEPRATTS.US", want: "ken@thepratts.us", ok: true},
 		{name: "spam prefix", address: "spam-ken@thepratts.us", want: "ken@thepratts.us", ok: true},
+		{name: "mixed-case prefix and address with whitespace", address: " SPAM-KeN@ThePratts.Us ", want: "ken@thepratts.us", ok: true},
 		{name: "ham prefix case insensitive", address: "HAM-ken@thepratts.us", want: "ken@thepratts.us", ok: true},
 		{name: "prefixed alias", address: "spam-ken@thepratts.info", want: "ken@thepratts.info", ok: true},
+		{name: "mixed-case address falls back to username", address: "KeN@Unknown.Example", want: "ken", ok: true},
 		{name: "exact prefixed address takes precedence", address: "spam-ken@example.test", want: "spam-ken@example.test", ok: true},
 		{name: "unknown prefixed address", address: "spam-nobody@thepratts.us"},
 		{name: "empty prefixed local part", address: "spam-@thepratts.us"},
