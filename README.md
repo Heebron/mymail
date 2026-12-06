@@ -233,9 +233,10 @@ without authentication.
 
 Recipients whose domain is not configured as local are relayed directly to the
 domain's MX host on port 25 only for authenticated SMTP sessions. MyMail tries MX
-hosts in preference order and returns a temporary SMTP failure if none accepts the
-message. Unauthenticated external recipients are rejected during `RCPT TO`; this
-prevents the server from operating as an open relay.
+hosts in preference order but stops on a permanent (`5xx`) response. If delivery
+fails, it returns a temporary SMTP failure. Unauthenticated external recipients
+are rejected during `RCPT TO`; this prevents the server from operating as an
+open relay.
 
 ## Configuration
 
@@ -603,5 +604,5 @@ test mailbox credentials without storing personal identifiers in the
 repository.
 
 ### Services
-[Email Setup Test](https://emailsetuptest.com/) is a web site that generates a unique email address to wich you send an
-emil. It processes that email and gives a deliverability report.
+[Email Setup Test](https://emailsetuptest.com/) is a web site that generates a unique email address to which you send an
+email. It processes that email and gives a deliverability report.
