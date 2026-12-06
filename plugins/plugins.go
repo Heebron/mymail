@@ -136,7 +136,9 @@ func (c *Chain) Initialize(ctx context.Context, plugins []PluginConfig) {
 
 		wl := make(map[string]struct{}, len(p.Whitelist))
 		for _, e := range p.Whitelist {
-			wl[e] = struct{}{}
+			if address := normalizeWhitelistAddress(e); address != "" {
+				wl[address] = struct{}{}
+			}
 		}
 
 		active = append(active, configuredProcessor{processor: processor, whitelist: wl})
@@ -209,8 +211,14 @@ func (c *Chain) Process(ctx context.Context, message *Message) Result {
 
 func (c *Chain) Add(processor Processor, wl map[string]struct{}) {
 	c.mu.Lock()
-	c.mu.Unlock()
-	c.processors = append(c.processors, configuredProcessor{processor, wl})
+	defer c.mu.Unlock()
+	normalized := make(map[string]struct{}, len(wl))
+	for address := range wl {
+		if address = normalizeWhitelistAddress(address); address != "" {
+			normalized[address] = struct{}{}
+		}
+	}
+	c.processors = append(c.processors, configuredProcessor{processor, normalized})
 }
 
 func matchesWhitelist(whitelist map[string]struct{}, message *Message) bool {
@@ -221,15 +229,19 @@ func matchesWhitelist(whitelist map[string]struct{}, message *Message) bool {
 		return false
 	}
 	if message.Recipient != "" {
-		_, ok := whitelist[strings.ToLower(strings.TrimSpace(message.Recipient))]
+		_, ok := whitelist[normalizeWhitelistAddress(message.Recipient)]
 		return ok
 	}
 	for _, recipient := range message.Recipients {
-		if _, ok := whitelist[strings.ToLower(strings.TrimSpace(recipient))]; ok {
+		if _, ok := whitelist[normalizeWhitelistAddress(recipient)]; ok {
 			return true
 		}
 	}
 	return false
+}
+
+func normalizeWhitelistAddress(address string) string {
+	return strings.ToLower(strings.TrimSpace(address))
 }
 
 func lenMessageData(message *Message) int {
