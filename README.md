@@ -20,6 +20,8 @@ this as my IMAP and SMTP production capability.
   sender authentication, and delivery guidance.
 - [Security notes](SECURITY.md) — implemented hardening, operator actions, and
   known limitations.
+- [IMAP and SMTP conformance report](CONFORMANCE.md) — RFC findings, status,
+  and known deviations.
 - [`mymail-password` guide](CMD_MYMAIL-PASSWORD.md) — generate bcrypt hashes
   without putting plaintext passwords in command arguments.
 - [Contributing](CONTRIBUTING.md) — development workflow and review standards.
@@ -36,6 +38,13 @@ this as my IMAP and SMTP production capability.
 - Recipient validation prevents delivery to unknown users on configured local domains;
   recipients at other domains are forwarded to that domain's MX host only after SMTP
   authentication.
+- `EHLO` advertises `SIZE`, `8BITMIME`, and `ENHANCEDSTATUSCODES`. `VRFY` returns
+  `252` without confirming whether a mailbox exists. Bare `RCPT TO:<postmaster>`
+  maps to `postmaster@<hostname>`.
+- Accepted SMTP messages receive a `Received:` trace header and local deliveries
+  receive an envelope-derived `Return-Path:`. Partial external delivery is
+  accepted once any recipient succeeds, with an RFC 3464 failure report sent to
+  the envelope sender; messages with a null sender are never bounced.
 - Outbound DKIM message signing (RFC 6376) with RSA-SHA256, relaxed header and
   body canonicalization, configurable domain, selector, and keys, and optional
   per-From-domain keys with a default fallback.
@@ -47,9 +56,19 @@ this as my IMAP and SMTP production capability.
   `IDLE` notifications for newly delivered messages, `STATUS`, `APPEND`, `FETCH`,
   `STORE`, `SEARCH`, `COPY`, `CHECK`,
   `EXPUNGE`, `CLOSE`, `LOGOUT`, and the corresponding `UID FETCH`, `UID STORE`,
-  `UID SEARCH`, `UID COPY`, and `UID EXPUNGE` actions. `APPEND` and `COPY`
-  report `APPENDUID` and `COPYUID` responses with the `UIDPLUS` capability;
+  `UID SEARCH`, `UID COPY`, and `UID EXPUNGE` actions. `APPEND` and `UID COPY`
+  return `APPENDUID` and `COPYUID` with the `UIDPLUS` capability;
   `STARTTLS` is available when TLS is configured.
+- IMAP `CAPABILITY` advertises `LITERAL+`, `SASL-IR`, `NAMESPACE`, `ID`,
+  `IDLE`, and `UIDPLUS`; when TLS is required, it reports `LOGINDISABLED`
+  until the connection is encrypted.
+- IMAP `SEARCH` supports flag, date, size, address, header, body, text, sequence,
+  and UID criteria with boolean combinations. `FETCH` supports ALL/FAST/FULL,
+  partial BODY sections, and the requested items; non-PEEK BODY and RFC822
+  downloads set `\Seen`.
+- Mailbox UIDNEXT is persisted and never decreases after expunges. UIDVALIDITY
+  stays stable for existing mailboxes and changes when a mailbox is recreated;
+  legacy UID lists continue to use validity 1.
 - Authenticated users can create, select, rename, and delete Maildir folders
   with `CREATE`, `LIST`, `SELECT`, `RENAME`, and `DELETE`; folders are listed as
   top-level siblings of `INBOX`, while nested folders use dot notation. The
@@ -266,6 +285,10 @@ at those domains are rejected rather than forwarded. For new deployments, use
 `password_hash` with a bcrypt hash, supplied through a protected environment
 variable, and restrict the configuration file to the service account. Legacy
 `password` and `password_sha256` values remain supported but should be migrated.
+
+Configure `postmaster@<hostname>` as a user or as an alias to an existing
+mailbox. The SMTP server maps the required bare `RCPT TO:<postmaster>` form to
+that address, so it must be routable locally.
 
 When `split_mode: on` and `split_listen` is configured, `split_ca_cert_file` is
 required to authenticate the connecting split peer's client certificate. Use a

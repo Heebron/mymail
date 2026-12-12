@@ -14,11 +14,29 @@ were not present or proposed patches that did not match the implementation.
   offers STARTTLS using the configured certificate, hides AUTH before TLS, and
   rejects plaintext AUTH with `530`. It still accepts unauthenticated inbound
   SMTP `MAIL` transactions without TLS so normal MX delivery can work.
+- **SMTP command behavior:** EHLO advertises `ENHANCEDSTATUSCODES`; `VRFY`
+  returns `252 2.5.0` without disclosing mailbox existence. Bare
+  `RCPT TO:<postmaster>` resolves to `postmaster@<hostname>`, which operators
+  must configure as a local mailbox or alias.
+- **IMAP capability discovery:** the server advertises `LITERAL+`, `SASL-IR`,
+  `NAMESPACE`, `ID`, `IDLE`, and `UIDPLUS`; `LOGINDISABLED` is advertised and
+  AUTH omitted until TLS when the listener requires encryption.
 - **Outbound SMTP transport:** when an MX advertises STARTTLS, MyMail attempts
   an encrypted connection and sends EHLO again after upgrading. TLS certificate
   and hostname verification results are logged, but verification failure does
   not stop delivery. If the TLS handshake fails, MyMail reconnects to that MX
   once and retries in plaintext.
+- **SMTP DATA framing and trace:** only `.<CRLF>` terminates inbound DATA; a dot
+  followed by bare LF remains body content. Accepted messages receive a
+  `Received:` header, messages with 100 or more existing trace headers are
+  rejected, and oversized DATA is drained through its terminator before a 552
+  response so the SMTP session can continue. Final local delivery replaces any
+  existing `Return-Path:` with the envelope sender.
+- **Partial outbound delivery:** MyMail tries every recipient before deciding
+  the DATA result. When any recipient succeeds, it returns 250 and sends an
+  RFC 3464 delivery-status report for failures using `MAIL FROM:<>`; messages
+  that already have a null reverse-path are not bounced. Relay is synchronous
+  and does not provide a durable retry queue.
 - **Password storage:** `password_hash` supports bcrypt. The
   `mymail-password` utility reads the password only from standard input, rejects
   empty inputs and passwords over 72 bytes, and outputs a bcrypt hash. Legacy

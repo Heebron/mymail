@@ -6,12 +6,15 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http/httptest"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -30,9 +33,10 @@ func testUsername(t *testing.T) string {
 }
 
 type imapTestSession struct {
-	t      *testing.T
-	conn   net.Conn
-	reader *bufio.Reader
+	t        *testing.T
+	conn     net.Conn
+	reader   *bufio.Reader
+	greeting string
 }
 
 func startIMAPTestSession(t *testing.T, server *Server) *imapTestSession {
@@ -47,8 +51,9 @@ func startIMAPTestSession(t *testing.T, server *Server) *imapTestSession {
 	})
 	go server.handle(context.Background(), serverConn)
 	session := &imapTestSession{t: t, conn: clientConn, reader: bufio.NewReader(clientConn)}
-	if greeting := session.readLine(); !strings.HasPrefix(greeting, "* OK") {
-		t.Fatalf("IMAP greeting = %q", greeting)
+	session.greeting = session.readLine()
+	if !strings.HasPrefix(session.greeting, "* OK") {
+		t.Fatalf("IMAP greeting = %q", session.greeting)
 	}
 	return session
 }
@@ -66,6 +71,18 @@ func (s *imapTestSession) writeLine(line string) {
 	s.t.Helper()
 	if _, err := io.WriteString(s.conn, line+"\r\n"); err != nil {
 		s.t.Fatal(err)
+	}
+}
+
+func readIMAPTaggedReply(session *imapTestSession, tag string) []string {
+	session.t.Helper()
+	var lines []string
+	for {
+		line := session.readLine()
+		lines = append(lines, line)
+		if strings.HasPrefix(line, tag+" ") {
+			return lines
+		}
 	}
 }
 
@@ -110,6 +127,430 @@ func TestIMAPRejectsSecondLoginAndAuthenticate(t *testing.T) {
 	session.writeLine("a004 NOOP")
 	if response := session.readLine(); response != "a004 OK NOOP completed" {
 		t.Fatalf("NOOP after rejected reauthentication = %q", response)
+	}
+}
+
+func TestIMAPLoginWithQuotedEscapesAndLiteralPasswords(t *testing.T) {
+	t.Run("quoted escapes", func(t *testing.T) {
+		server := testIMAPSessionServer(t)
+		server.Authenticate = func(username, password string) bool {
+			return username == "alice@example.test" && password == `secret"quoted`
+		}
+		session := startIMAPTestSession(t, server)
+		session.writeLine(`a001 LOGIN alice@example.test "secret\"quoted"`)
+		if response := session.readLine(); !strings.HasPrefix(response, "a001 OK") {
+			t.Fatalf("LOGIN with escaped quote response = %q", response)
+		}
+	})
+
+	t.Run("synchronizing literal", func(t *testing.T) {
+		session := startIMAPTestSession(t, testIMAPSessionServer(t))
+		session.writeLine("a001 LOGIN alice@example.test {6}")
+		if response := session.readLine(); response != "+ Ready for literal data" {
+			t.Fatalf("LOGIN literal continuation = %q", response)
+		}
+		if _, err := io.WriteString(session.conn, "secret\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		if response := session.readLine(); !strings.HasPrefix(response, "a001 OK") {
+			t.Fatalf("LOGIN with literal password response = %q", response)
+		}
+	})
+
+	t.Run("non-synchronizing literal", func(t *testing.T) {
+		session := startIMAPTestSession(t, testIMAPSessionServer(t))
+		if _, err := io.WriteString(session.conn, "a001 LOGIN alice@example.test {6+}\r\nsecret\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		if response := session.readLine(); !strings.HasPrefix(response, "a001 OK") {
+			t.Fatalf("LOGIN with non-synchronizing literal password response = %q", response)
+		}
+	})
+}
+
+func TestIMAPAppendLogsRedactLiteralBody(t *testing.T) {
+	arguments := imapLogArguments("APPEND", []string{"INBOX", "private message body"})
+	if strings.Contains(strings.Join(arguments, " "), "private message body") {
+		t.Fatalf("APPEND log arguments expose literal body: %#v", arguments)
+	}
+	if arguments[len(arguments)-1] != "[LITERAL REDACTED]" {
+		t.Fatalf("APPEND log arguments = %#v", arguments)
+	}
+}
+
+func TestIMAPCapabilitiesAndGreetingAdvertiseImplementedExtensions(t *testing.T) {
+	server := testIMAPSessionServer(t)
+	server.RequireSTARTTLS = true
+	server.StartTLSConfig = &tls.Config{}
+	server.Version = "1.2.3"
+	session := startIMAPTestSession(t, server)
+	greeting := session.greeting
+	if !strings.Contains(greeting, "[CAPABILITY ") || !strings.Contains(greeting, "LITERAL+") || !strings.Contains(greeting, "SASL-IR") {
+		t.Fatalf("greeting capabilities = %q", greeting)
+	}
+	session.writeLine("a001 CAPABILITY")
+	capabilityLine := session.readLine()
+	if !strings.HasPrefix(capabilityLine, "* CAPABILITY ") {
+		t.Fatalf("CAPABILITY response = %q", capabilityLine)
+	}
+	if response := session.readLine(); response != "a001 OK CAPABILITY completed" {
+		t.Fatalf("CAPABILITY completion = %q", response)
+	}
+	for _, capability := range []string{"IMAP4rev1", "LITERAL+", "SASL-IR", "NAMESPACE", "ID", "IDLE", "UIDPLUS", "LOGINDISABLED", "STARTTLS"} {
+		if !strings.Contains(capabilityLine, capability) {
+			t.Errorf("CAPABILITY response %q missing %s", capabilityLine, capability)
+		}
+	}
+	if strings.Contains(capabilityLine, " APPEND") || strings.Contains(capabilityLine, "AUTH=") {
+		t.Fatalf("CAPABILITY response advertises unavailable capabilities: %q", capabilityLine)
+	}
+	secureCapabilities := server.capabilitiesForTLS(true)
+	if !strings.Contains(secureCapabilities, "AUTH=PLAIN") || strings.Contains(secureCapabilities, "LOGINDISABLED") || strings.Contains(secureCapabilities, " APPEND") {
+		t.Fatalf("TLS capabilities = %q", secureCapabilities)
+	}
+}
+
+func TestIMAPAuthenticateCancellationBase64AndAuthzid(t *testing.T) {
+	t.Run("cancel", func(t *testing.T) {
+		session := startIMAPTestSession(t, testIMAPSessionServer(t))
+		session.writeLine("a001 AUTHENTICATE PLAIN")
+		if response := session.readLine(); response != "+ " {
+			t.Fatalf("AUTHENTICATE challenge = %q", response)
+		}
+		session.writeLine("*")
+		if response := session.readLine(); !strings.HasPrefix(response, "a001 BAD ") {
+			t.Fatalf("AUTHENTICATE cancel response = %q, want BAD", response)
+		}
+		session.writeLine("a002 NOOP")
+		if response := session.readLine(); response != "a002 OK NOOP completed" {
+			t.Fatalf("NOOP after AUTHENTICATE cancel = %q", response)
+		}
+	})
+
+	t.Run("bad base64", func(t *testing.T) {
+		session := startIMAPTestSession(t, testIMAPSessionServer(t))
+		session.writeLine("a001 AUTHENTICATE PLAIN !")
+		if response := session.readLine(); !strings.HasPrefix(response, "a001 BAD ") {
+			t.Fatalf("AUTHENTICATE bad base64 response = %q, want BAD", response)
+		}
+	})
+
+	t.Run("mismatched authzid", func(t *testing.T) {
+		session := startIMAPTestSession(t, testIMAPSessionServer(t))
+		credentials := base64.StdEncoding.EncodeToString([]byte("other\x00alice@example.test\x00secret"))
+		session.writeLine("a001 AUTHENTICATE PLAIN " + credentials)
+		if response := session.readLine(); !strings.HasPrefix(response, "a001 NO [AUTHENTICATIONFAILED]") {
+			t.Fatalf("AUTHENTICATE mismatched authzid response = %q, want NO", response)
+		}
+	})
+}
+
+func TestIMAPAuthenticationLimitSendsUntaggedBYE(t *testing.T) {
+	server := testIMAPSessionServer(t)
+	server.Authenticate = func(string, string) bool { return false }
+	server.AuthLimiter = auth.NewLimiter(auth.Config{
+		MaxAttemptsPerConnection: 1,
+		MaxFailuresPerIP:         10,
+		MaxFailuresPerAccount:    10,
+		BackoffBase:              time.Millisecond,
+		BackoffMax:               time.Millisecond,
+		ResponseDelayMax:         time.Millisecond,
+		FailureWindow:            time.Minute,
+	})
+	session := startIMAPTestSession(t, server)
+	session.writeLine("a001 LOGIN alice@example.test wrong")
+	if response := session.readLine(); !strings.HasPrefix(response, "a001 NO ") {
+		t.Fatalf("first LOGIN response = %q", response)
+	}
+	session.writeLine("a002 LOGIN alice@example.test wrong")
+	if response := session.readLine(); !strings.HasPrefix(response, "* BYE ") {
+		t.Fatalf("authentication limit response = %q, want untagged BYE", response)
+	}
+}
+
+func TestIMAPIDIdleAndNamespaceSessionBehavior(t *testing.T) {
+	session := startIMAPTestSession(t, testIMAPSessionServer(t))
+	session.writeLine("a001 NAMESPACE")
+	if response := session.readLine(); !strings.HasPrefix(response, "a001 NO ") {
+		t.Fatalf("unauthenticated NAMESPACE response = %q, want NO", response)
+	}
+	session.writeLine("a002 LOGIN alice@example.test secret")
+	if response := session.readLine(); !strings.HasPrefix(response, "a002 OK") {
+		t.Fatalf("LOGIN response = %q", response)
+	}
+	session.writeLine("a003 NAMESPACE")
+	if response := session.readLine(); response != `* NAMESPACE (("" ".")) NIL NIL` {
+		t.Fatalf("NAMESPACE response = %q", response)
+	}
+	if response := session.readLine(); response != "a003 OK NAMESPACE completed" {
+		t.Fatalf("NAMESPACE completion = %q", response)
+	}
+	session.writeLine("a004 ID NIL")
+	if response := session.readLine(); response != `* ID ("name" "MyMail" "version" "devel")` {
+		t.Fatalf("ID response = %q", response)
+	}
+	if response := session.readLine(); response != "a004 OK ID completed" {
+		t.Fatalf("ID completion = %q", response)
+	}
+	session.writeLine("a005 IDLE")
+	if response := session.readLine(); response != "+ idling" {
+		t.Fatalf("IDLE without selected mailbox response = %q", response)
+	}
+	session.writeLine("DONE")
+	if response := session.readLine(); response != "a005 OK IDLE terminated" {
+		t.Fatalf("IDLE completion = %q", response)
+	}
+}
+
+func TestIMAPStatusItemsAndStoreSyntax(t *testing.T) {
+	server := testIMAPSessionServer(t)
+	if _, err := server.Store.Deliver("alice", []byte("Subject: status\r\n\r\nmessage\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	session := startIMAPTestSession(t, server)
+	session.login()
+	session.writeLine("a002 STATUS INBOX (MESSAGES UIDNEXT)")
+	if response := session.readLine(); response != `* STATUS "INBOX" (MESSAGES 1 UIDNEXT 2)` {
+		t.Fatalf("STATUS response = %q, want only requested items", response)
+	}
+	if response := session.readLine(); response != "a002 OK STATUS completed" {
+		t.Fatalf("STATUS completion = %q", response)
+	}
+	session.writeLine("a003 STATUS INBOX")
+	if response := session.readLine(); !strings.HasPrefix(response, "a003 BAD ") {
+		t.Fatalf("incomplete STATUS response = %q, want BAD", response)
+	}
+	session.writeLine("a004 STATUS INBOX (MESSAGES INVALID)")
+	if response := session.readLine(); !strings.HasPrefix(response, "a004 BAD ") {
+		t.Fatalf("invalid STATUS item response = %q, want BAD", response)
+	}
+	session.writeLine("a005 SELECT INBOX")
+	readIMAPTaggedReply(session, "a005")
+	session.writeLine("a006 STORE 1 BOGUS (\\Seen)")
+	if response := session.readLine(); !strings.HasPrefix(response, "a006 BAD ") {
+		t.Fatalf("unknown STORE operation response = %q, want BAD", response)
+	}
+	session.writeLine("a007 STORE 1 +FLAGS")
+	if response := session.readLine(); !strings.HasPrefix(response, "a007 BAD ") {
+		t.Fatalf("incomplete STORE response = %q, want BAD", response)
+	}
+}
+
+func TestIMAPSelectListCreateAndMailboxResponses(t *testing.T) {
+	server := testIMAPSessionServer(t)
+	first, err := server.Store.Deliver("alice", []byte("Subject: first\r\n\r\nfirst\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.Store.Deliver("alice", []byte("Subject: second\r\n\r\nsecond\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.Store.SetFlags("alice", first, map[byte]bool{'S': true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Store.Ensure("alice/Projects.Child"); err != nil {
+		t.Fatal(err)
+	}
+	session := startIMAPTestSession(t, server)
+	session.login()
+	session.writeLine("a002 SELECT INBOX")
+	selectLines := readIMAPTaggedReply(session, "a002")
+	if !slices.Contains(selectLines, `* FLAGS (\Answered \Flagged \Deleted \Seen \Draft \Recent)`) {
+		t.Fatalf("SELECT response lacks FLAGS: %v", selectLines)
+	}
+	if !slices.Contains(selectLines, `* OK [PERMANENTFLAGS (\Answered \Flagged \Deleted \Seen \Draft)] permanent flags`) {
+		t.Fatalf("SELECT response lacks PERMANENTFLAGS: %v", selectLines)
+	}
+	if !slices.Contains(selectLines, "* OK [UNSEEN 2] first unseen message") {
+		t.Fatalf("SELECT response lacks first unseen sequence: %v", selectLines)
+	}
+	session.writeLine("a003 EXAMINE INBOX")
+	examineLines := readIMAPTaggedReply(session, "a003")
+	if !slices.Contains(examineLines, "* OK [PERMANENTFLAGS ()] permanent flags") {
+		t.Fatalf("EXAMINE response lacks read-only PERMANENTFLAGS: %v", examineLines)
+	}
+	session.writeLine(`a004 LIST "" ""`)
+	if response := session.readLine(); response != `* LIST (\Noselect) "." ""` {
+		t.Fatalf(`LIST empty pattern response = %q`, response)
+	}
+	if response := session.readLine(); response != "a004 OK LIST completed" {
+		t.Fatalf("LIST empty pattern completion = %q", response)
+	}
+	session.writeLine(`a005 LIST "Projects." "%"`)
+	if response := session.readLine(); response != `* LIST (\HasNoChildren) "." "Projects.Child"` {
+		t.Fatalf("LIST reference response = %q", response)
+	}
+	if response := session.readLine(); response != "a005 OK LIST completed" {
+		t.Fatalf("LIST reference completion = %q", response)
+	}
+	session.writeLine(`a006 CREATE "Projects.Child"`)
+	if response := session.readLine(); !strings.HasPrefix(response, "a006 NO [ALREADYEXISTS]") {
+		t.Fatalf("CREATE existing mailbox response = %q, want ALREADYEXISTS", response)
+	}
+}
+
+func TestIMAPUIDNEXTDoesNotDecreaseAfterExpunge(t *testing.T) {
+	server := testIMAPSessionServer(t)
+	if _, err := server.Store.Deliver("alice", []byte("Subject: first\r\n\r\nfirst\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.Store.Deliver("alice", []byte("Subject: second\r\n\r\nsecond\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := server.Store.List("alice")
+	if err != nil || len(messages) != 2 {
+		t.Fatalf("messages = %#v error=%v", messages, err)
+	}
+	if err := server.Store.DeleteFrom("alice", messages[1]); err != nil {
+		t.Fatal(err)
+	}
+	session := startIMAPTestSession(t, server)
+	session.login()
+	session.writeLine("a002 SELECT INBOX")
+	selectLines := readIMAPTaggedReply(session, "a002")
+	if !slices.Contains(selectLines, "* OK [UIDNEXT 3] next uid") {
+		t.Fatalf("UIDNEXT moved backwards after deleting newest message: %v", selectLines)
+	}
+}
+
+func TestIMAPUIDVALIDITYChangesWhenMailboxIsRecreated(t *testing.T) {
+	server := testIMAPSessionServer(t)
+	if err := server.Store.Ensure("alice/Projects"); err != nil {
+		t.Fatal(err)
+	}
+	session := startIMAPTestSession(t, server)
+	session.login()
+	session.writeLine("a002 SELECT Projects")
+	firstSelect := readIMAPTaggedReply(session, "a002")
+	firstValidity := imapResponseValue(firstSelect, "UIDVALIDITY")
+	if firstValidity == "" {
+		t.Fatalf("initial SELECT has no UIDVALIDITY: %v", firstSelect)
+	}
+	if err := server.Store.DeleteMailbox("alice/Projects"); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Store.Ensure("alice/Projects"); err != nil {
+		t.Fatal(err)
+	}
+	session.writeLine("a003 SELECT Projects")
+	secondSelect := readIMAPTaggedReply(session, "a003")
+	secondValidity := imapResponseValue(secondSelect, "UIDVALIDITY")
+	if secondValidity == "" || secondValidity == firstValidity {
+		t.Fatalf("UIDVALIDITY did not change after recreation: first=%q second=%q responses=%v", firstValidity, secondValidity, secondSelect)
+	}
+}
+
+func imapResponseValue(lines []string, responseCode string) string {
+	for _, line := range lines {
+		prefix := "* OK [" + responseCode + " "
+		if strings.HasPrefix(line, prefix) {
+			return strings.TrimSuffix(strings.TrimPrefix(line, prefix), "] mailbox selected")
+		}
+	}
+	return ""
+}
+
+func TestIMAPAppendAndCopyMissingMailboxReturnTryCreate(t *testing.T) {
+	server := testIMAPSessionServer(t)
+	if _, err := server.Store.Deliver("alice", []byte("Subject: source\r\n\r\nsource\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	session := startIMAPTestSession(t, server)
+	session.login()
+	session.writeLine("a002 SELECT INBOX")
+	readIMAPTaggedReply(session, "a002")
+	message := []byte("Subject: append\r\n\r\nappend\r\n")
+	session.writeLine(fmt.Sprintf("a003 APPEND Missing {%d}", len(message)))
+	if response := session.readLine(); response != "+ Ready for literal data" {
+		t.Fatalf("APPEND continuation = %q", response)
+	}
+	if _, err := io.WriteString(session.conn, string(message)+"\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if response := session.readLine(); !strings.HasPrefix(response, "a003 NO [TRYCREATE]") {
+		t.Fatalf("APPEND missing mailbox response = %q, want TRYCREATE", response)
+	}
+	session.writeLine("a004 COPY 1 Missing")
+	if response := session.readLine(); !strings.HasPrefix(response, "a004 NO [TRYCREATE]") {
+		t.Fatalf("COPY missing mailbox response = %q, want TRYCREATE", response)
+	}
+	if exists, err := server.Store.MailboxExists("alice/Missing"); err != nil || exists {
+		t.Fatal("APPEND or COPY created the missing destination mailbox")
+	}
+}
+
+func TestIMAPAppendAppliesInternalDate(t *testing.T) {
+	server := testIMAPSessionServer(t)
+	session := startIMAPTestSession(t, server)
+	session.login()
+	message := []byte("Subject: dated append\r\n\r\nbody\r\n")
+	session.writeLine(fmt.Sprintf(`a002 APPEND INBOX "18-Oct-2026 09:51:00 +0000" {%d}`, len(message)))
+	if response := session.readLine(); response != "+ Ready for literal data" {
+		t.Fatalf("APPEND continuation = %q", response)
+	}
+	if _, err := io.WriteString(session.conn, string(message)+"\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if response := session.readLine(); !strings.HasPrefix(response, "a002 OK [APPENDUID ") {
+		t.Fatalf("APPEND response = %q", response)
+	}
+	messages, err := server.Store.List("alice")
+	if err != nil || len(messages) != 1 {
+		t.Fatalf("appended messages = %#v error=%v", messages, err)
+	}
+	want := time.Date(2026, time.October, 18, 9, 51, 0, 0, time.UTC)
+	if !messages[0].InternalDate.Equal(want) {
+		t.Fatalf("APPEND INTERNALDATE = %s, want %s", messages[0].InternalDate, want)
+	}
+}
+
+func TestIMAPRenameINBOXMovesMessagesToNewMailbox(t *testing.T) {
+	server := testIMAPSessionServer(t)
+	if _, err := server.Store.Deliver("alice", []byte("Subject: inbox\r\n\r\nbody\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	session := startIMAPTestSession(t, server)
+	session.login()
+	session.writeLine("a002 RENAME INBOX Archive")
+	if response := session.readLine(); !strings.HasPrefix(response, "a002 OK ") {
+		t.Fatalf("RENAME INBOX response = %q", response)
+	}
+	archived, err := server.Store.List("alice/Archive")
+	if err != nil || len(archived) != 1 {
+		t.Fatalf("renamed INBOX messages = %#v error=%v", archived, err)
+	}
+	inbox, err := server.Store.List("alice")
+	if err != nil || len(inbox) != 0 {
+		t.Fatalf("INBOX after rename = %#v error=%v", inbox, err)
+	}
+}
+
+func TestCopyMessagesAtomicallyRollsBackPartialCopy(t *testing.T) {
+	source := []maildir.Message{{Filename: "first"}, {Filename: "second"}}
+	destination := make(map[string]bool)
+	var removed []string
+	calls := 0
+	_, err := copyMessagesAtomically(source, func(message maildir.Message) (maildir.Message, error) {
+		calls++
+		copy := maildir.Message{Filename: "copy-" + message.Filename, Path: "/copy/" + message.Filename}
+		destination[copy.Filename] = true
+		if calls == 2 {
+			return copy, errors.New("injected second-copy failure")
+		}
+		return copy, nil
+	}, func(message maildir.Message) error {
+		removed = append(removed, message.Filename)
+		delete(destination, message.Filename)
+		return nil
+	})
+	if err == nil {
+		t.Fatal("copyMessagesAtomically succeeded after an injected failure")
+	}
+	if len(destination) != 0 {
+		t.Fatalf("destination retained partially copied messages: %v", destination)
+	}
+	if !slices.Equal(removed, []string{"copy-second", "copy-first"}) {
+		t.Fatalf("rollback order = %v", removed)
 	}
 }
 
@@ -289,7 +730,7 @@ func TestIMAPGreetingIncludesVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.TrimRight(greeting, "\r\n"); got != "* OK mail.example.test MyMail IMAP4rev1 ready (version v1.2.3-test)" {
+	if got := strings.TrimRight(greeting, "\r\n"); got != "* OK [CAPABILITY IMAP4rev1 LITERAL+ SASL-IR NAMESPACE ID IDLE UIDPLUS LOGINDISABLED] mail.example.test MyMail IMAP4rev1 ready (version v1.2.3-test)" {
 		t.Fatalf("greeting = %q", got)
 	}
 }
@@ -420,7 +861,7 @@ func TestHandleAuthenticatePlain(t *testing.T) {
 		}
 	}
 
-	if greeting := readLine(); greeting != "* OK mail.example.test MyMail IMAP4rev1 ready (version devel)" {
+	if greeting := readLine(); greeting != "* OK [CAPABILITY IMAP4rev1 LITERAL+ SASL-IR NAMESPACE ID IDLE UIDPLUS AUTH=PLAIN AUTH=LOGIN] mail.example.test MyMail IMAP4rev1 ready (version devel)" {
 		t.Fatalf("greeting = %q", greeting)
 	}
 	writeLine("a001 AUTHENTICATE PLAIN")
@@ -487,8 +928,10 @@ func TestIdleReportsNewMessages(t *testing.T) {
 		t.Fatalf("login result = %q", result)
 	}
 	writeLine("a002 SELECT INBOX")
-	for i := 0; i < 5; i++ {
-		readLine()
+	for {
+		if line := readLine(); strings.HasPrefix(line, "a002 ") {
+			break
+		}
 	}
 	writeLine("a003 IDLE")
 	if result := readLine(); result != "+ idling" {
@@ -645,15 +1088,19 @@ func TestHandleAppendLiteral(t *testing.T) {
 	if result := readLine(); !strings.HasPrefix(result, "a001 OK") {
 		t.Fatalf("login result = %q", result)
 	}
+	validity, _, err := store.UIDState(testUser)
+	if err != nil {
+		t.Fatal(err)
+	}
 	message := []byte("From: sender@example.test\r\nSubject: copied\r\n\r\nhello\r\n")
 	writeLine(fmt.Sprintf("a002 APPEND INBOX (\\Seen) \"18-Oct-2026 09:51:00 +0000\" {%d}", len(message)))
 	if response := readLine(); response != "+ Ready for literal data" {
 		t.Fatalf("literal response = %q", response)
 	}
-	if _, err := clientConn.Write(message); err != nil {
+	if _, err := clientConn.Write(append(append([]byte(nil), message...), '\r', '\n')); err != nil {
 		t.Fatal(err)
 	}
-	if result := readLine(); result != "a002 OK [APPENDUID 1 1] APPEND completed" {
+	if result := readLine(); result != fmt.Sprintf("a002 OK [APPENDUID %d 1] APPEND completed", validity) {
 		t.Fatalf("append result = %q", result)
 	}
 	secondMessage := []byte("From: second@example.test\r\nSubject: copied second\r\n\r\nsecond body\r\n")
@@ -661,10 +1108,10 @@ func TestHandleAppendLiteral(t *testing.T) {
 	if response := readLine(); response != "+ Ready for literal data" {
 		t.Fatalf("second literal response = %q", response)
 	}
-	if _, err := clientConn.Write(secondMessage); err != nil {
+	if _, err := clientConn.Write(append(append([]byte(nil), secondMessage...), '\r', '\n')); err != nil {
 		t.Fatal(err)
 	}
-	if result := readLine(); result != "a003 OK [APPENDUID 1 2] APPEND completed" {
+	if result := readLine(); result != fmt.Sprintf("a003 OK [APPENDUID %d 2] APPEND completed", validity) {
 		t.Fatalf("second append result = %q", result)
 	}
 	writeLine("")
@@ -747,8 +1194,10 @@ func TestHandleAppendVisibleThroughUIDRefresh(t *testing.T) {
 		t.Fatalf("login result = %q", result)
 	}
 	writeLine("a002 SELECT INBOX")
-	for index := 0; index < 5; index++ {
-		readLine()
+	for {
+		if line := readLine(); strings.HasPrefix(line, "a002 ") {
+			break
+		}
 	}
 
 	message := []byte("From: sender@example.test\r\nSubject: copied\r\n\r\nhello\r\n")
@@ -756,7 +1205,7 @@ func TestHandleAppendVisibleThroughUIDRefresh(t *testing.T) {
 	if response := readLine(); response != "+ Ready for literal data" {
 		t.Fatalf("literal response = %q", response)
 	}
-	if _, err := clientConn.Write(message); err != nil {
+	if _, err := clientConn.Write(append(append([]byte(nil), message...), '\r', '\n')); err != nil {
 		t.Fatal(err)
 	}
 	if response := readLine(); response != "* 1 EXISTS" {
@@ -1014,6 +1463,159 @@ func TestSequenceFetchNotifiesExternalAppendBeforeFetching(t *testing.T) {
 	}
 }
 
+func TestFetchPartialItemsSeenMacrosAndBadEmptyList(t *testing.T) {
+	store, err := maildir.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := []byte("From: sender@example.test\r\nSubject: fetch test\r\n\r\nbody-0123456789\r\n")
+	if _, err := store.Deliver("alice", message); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{Store: store}
+	state := &session{authenticated: true, selected: true, mailbox: "alice"}
+	var output bytes.Buffer
+	writer := bufio.NewWriter(&output)
+	fetch := func(args []string) string {
+		t.Helper()
+		output.Reset()
+		server.fetch("a001", args, state, writer, false)
+		return output.String()
+	}
+
+	partial := fetch([]string{"1", "BODY.PEEK[]<0.10>"})
+	if !strings.Contains(partial, "BODY[]<0> {10}\r\nFrom: send") || strings.Contains(partial, "body-0123456789") {
+		t.Fatalf("partial FETCH response = %q", partial)
+	}
+	messages, err := store.List("alice")
+	if err != nil || len(messages) != 1 || messages[0].Flags['S'] {
+		t.Fatalf("PEEK partial changed \\Seen: messages=%#v error=%v", messages, err)
+	}
+
+	header := fetch([]string{"1", "BODY[HEADER]"})
+	if !strings.Contains(header, "FLAGS (\\Seen") || !strings.Contains(header, "BODY[HEADER]") {
+		t.Fatalf("BODY[HEADER] response did not include implicit Seen flag: %q", header)
+	}
+	messages, err = store.List("alice")
+	if err != nil || len(messages) != 1 || !messages[0].Flags['S'] {
+		t.Fatalf("BODY[HEADER] did not set Seen: messages=%#v error=%v", messages, err)
+	}
+
+	size := fetch([]string{"1", "RFC822.SIZE"})
+	if strings.Contains(size, "FLAGS") || strings.Contains(size, "INTERNALDATE") || strings.Contains(size, "BODY[") || !strings.Contains(size, "RFC822.SIZE") {
+		t.Fatalf("RFC822.SIZE returned unrequested items: %q", size)
+	}
+	all := fetch([]string{"1", "ALL"})
+	if !strings.Contains(all, "ENVELOPE") || !strings.Contains(all, "RFC822.SIZE") || !strings.Contains(all, "INTERNALDATE") || strings.Contains(all, "BODY[") {
+		t.Fatalf("ALL macro response = %q", all)
+	}
+	fast := fetch([]string{"1", "FAST"})
+	if !strings.Contains(fast, "FLAGS") || !strings.Contains(fast, "RFC822.SIZE") || !strings.Contains(fast, "INTERNALDATE") || strings.Contains(fast, "ENVELOPE") {
+		t.Fatalf("FAST macro response = %q", fast)
+	}
+	body := fetch([]string{"1", "BODY"})
+	if !strings.Contains(body, `BODY ("TEXT" "PLAIN"`) || strings.Contains(body, "BODYSTRUCTURE") {
+		t.Fatalf("BODY fetch response = %q", body)
+	}
+	if response := fetch([]string{"1"}); !strings.HasPrefix(response, "a001 BAD ") {
+		t.Fatalf("empty FETCH item list response = %q, want BAD", response)
+	}
+	if response := fetch([]string{"1", "()"}); !strings.HasPrefix(response, "a001 BAD ") {
+		t.Fatalf("empty parenthesized FETCH item list response = %q, want BAD", response)
+	}
+}
+
+func TestIMAPSearchGrammarSupportsFlagsLogicDatesAndHeaders(t *testing.T) {
+	server := testIMAPSessionServer(t)
+	store := server.Store
+	first, err := store.Deliver("alice", []byte("From: sender@example.test\r\nTo: alice@example.test\r\nSubject: Alpha invoice\r\nX-Test: blue\r\nDate: Sun, 18 Oct 2026 15:19:34 +0000\r\n\r\nalpha body\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.Deliver("alice", []byte("From: other@example.test\r\nTo: alice@example.test\r\nSubject: Beta notice\r\nX-Test: green\r\nDate: Sun, 18 Oct 2026 15:19:34 +0000\r\n\r\nother body\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	third, err := store.Deliver("alice", []byte("From: third@example.test\r\nTo: alice@example.test\r\nSubject: Gamma report\r\nX-Test: blue\r\nDate: Sun, 18 Oct 2026 15:19:34 +0000\r\n\r\nbody needle\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldDate := time.Date(2025, time.December, 15, 12, 0, 0, 0, time.Local)
+	if err := os.Chtimes(first.Path, oldDate, oldDate); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := store.List("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range messages {
+		if message.Filename == second.Filename {
+			updated, err := store.SetFlags("alice", message, map[byte]bool{'S': true, 'D': true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			second = updated
+		}
+	}
+	messages, err = store.List("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sequenceFor := func(filenames ...string) string {
+		wanted := make(map[string]bool, len(filenames))
+		for _, filename := range filenames {
+			wanted[filename] = true
+		}
+		var sequence []string
+		for index, message := range messages {
+			if wanted[message.Filename] {
+				sequence = append(sequence, strconv.Itoa(index+1))
+			}
+		}
+		return strings.Join(sequence, " ")
+	}
+	allUnseen := sequenceFor(first.Filename, third.Filename)
+	undeleted := sequenceFor(first.Filename, third.Filename)
+	seenNot := sequenceFor(first.Filename, third.Filename)
+	fromOrSubject := sequenceFor(first.Filename, second.Filename)
+	since := sequenceFor(second.Filename, third.Filename)
+	needle := sequenceFor(third.Filename)
+	alpha := sequenceFor(first.Filename)
+	blueHeader := sequenceFor(first.Filename, third.Filename)
+
+	session := startIMAPTestSession(t, server)
+	session.login()
+	session.writeLine("a002 SELECT INBOX")
+	readIMAPTaggedReply(session, "a002")
+	queries := []struct {
+		criteria string
+		want     string
+	}{
+		{criteria: "UNSEEN", want: allUnseen},
+		{criteria: "UNDELETED", want: undeleted},
+		{criteria: "OR FROM sender@example.test SUBJECT Beta", want: fromOrSubject},
+		{criteria: "1:3 NOT SEEN", want: seenNot},
+		{criteria: "SINCE 1-Jan-2026", want: since},
+		{criteria: `BODY needle`, want: needle},
+		{criteria: `TEXT Alpha`, want: alpha},
+		{criteria: `HEADER X-Test blue`, want: blueHeader},
+	}
+	for index, query := range queries {
+		tag := fmt.Sprintf("a%03d", index+3)
+		session.writeLine(tag + " SEARCH " + query.criteria)
+		if response := session.readLine(); response != "* SEARCH "+query.want {
+			t.Errorf("SEARCH %s response = %q, want %q", query.criteria, response, "* SEARCH "+query.want)
+		}
+		if response := session.readLine(); !strings.HasPrefix(response, tag+" OK") {
+			t.Errorf("SEARCH %s completion = %q", query.criteria, response)
+		}
+	}
+	session.writeLine("a011 SEARCH CHARSET ISO-8859-1 ALL")
+	if response := session.readLine(); !strings.HasPrefix(response, "a011 NO [BADCHARSET") {
+		t.Fatalf("unsupported SEARCH charset response = %q, want BADCHARSET", response)
+	}
+}
+
 func TestUIDFetchReturnsRequestedBodySections(t *testing.T) {
 	store, err := maildir.New(t.TempDir())
 	if err != nil {
@@ -1152,7 +1754,7 @@ func TestFetchNumericBodySectionReturnsPlainBody(t *testing.T) {
 	}
 }
 
-func TestHeaderFetchKeepsMessageUnread(t *testing.T) {
+func TestHeaderFetchSetsSeenAndKeepsRecent(t *testing.T) {
 	store, err := maildir.New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1168,12 +1770,12 @@ func TestHeaderFetchKeepsMessageUnread(t *testing.T) {
 	if err := writer.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(output.String(), "FLAGS (\\Recent)") {
-		t.Fatalf("new message fetch flags = %q; want \\Recent", output.String())
+	if !strings.Contains(output.String(), "FLAGS (\\Seen \\Recent)") {
+		t.Fatalf("new message fetch flags = %q; want \\Seen and \\Recent", output.String())
 	}
 	messages, err := store.List("alice")
-	if err != nil || len(messages) != 1 || messages[0].Flags['S'] {
-		t.Fatalf("header fetch changed message flags = %#v, error = %v; want unread", messages, err)
+	if err != nil || len(messages) != 1 || !messages[0].Flags['S'] {
+		t.Fatalf("header fetch did not set Seen = %#v, error = %v", messages, err)
 	}
 	output.Reset()
 	server.fetch("a002", []string{"1", "(UID BODY[])"}, state, writer, true)
@@ -1246,8 +1848,12 @@ func TestCopyAndUIDExpunge(t *testing.T) {
 		responses = append(responses, fmt.Sprintf(format, args...))
 		return nil
 	}
+	validity, _, err := store.UIDState(testUser)
+	if err != nil {
+		t.Fatal(err)
+	}
 	server.copy("a001", []string{"2", "INBOX"}, state, write, true)
-	if len(responses) != 2 || responses[0] != "* 3 EXISTS" || !strings.Contains(responses[1], "COPYUID 1 2 3") {
+	if len(responses) != 2 || responses[0] != "* 3 EXISTS" || !strings.Contains(responses[1], fmt.Sprintf("COPYUID %d 2 3", validity)) {
 		t.Fatalf("copy responses = %#v", responses)
 	}
 	responses = nil
@@ -1294,7 +1900,12 @@ func TestCopyToSlashQualifiedFolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Deliver(testUser, []byte("Subject: source\r\n\r\nbody\r\n")); err != nil {
+	source, err := store.Deliver(testUser, []byte("Subject: source\r\n\r\nbody\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceDate := time.Date(2026, time.October, 18, 9, 51, 0, 0, time.UTC)
+	if source, err = store.SetInternalDate(testUser, source, sourceDate); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Ensure(testUser + "/BitcoinLayer"); err != nil {
@@ -1308,8 +1919,12 @@ func TestCopyToSlashQualifiedFolder(t *testing.T) {
 		responses = append(responses, fmt.Sprintf(format, args...))
 		return nil
 	}
+	validity, _, err := store.UIDState(testUser + "/BitcoinLayer")
+	if err != nil {
+		t.Fatal(err)
+	}
 	server.copy("a001", []string{"1", "INBOX/BitcoinLayer"}, state, write, false)
-	if len(responses) != 1 || responses[0] != "a001 OK COPY completed" {
+	if len(responses) != 1 || !strings.Contains(responses[0], fmt.Sprintf("COPYUID %d 1 1", validity)) {
 		t.Fatalf("copy responses = %#v", responses)
 	}
 	messages, err := store.List(testUser + "/BitcoinLayer")
@@ -1318,6 +1933,9 @@ func TestCopyToSlashQualifiedFolder(t *testing.T) {
 	}
 	if len(messages) != 1 {
 		t.Fatalf("destination messages = %d, want 1", len(messages))
+	}
+	if !messages[0].InternalDate.Equal(sourceDate) {
+		t.Fatalf("copied INTERNALDATE = %s, want %s", messages[0].InternalDate, sourceDate)
 	}
 }
 
@@ -1404,7 +2022,7 @@ func TestStatusQuotesMailboxWithSpaces(t *testing.T) {
 	}
 	writeLine(`a003 STATUS "Folder With Space" (MESSAGES UNSEEN)`)
 	status := readLine()
-	if status != `* STATUS "Folder With Space" (MESSAGES 0 RECENT 0 UNSEEN 0 UIDNEXT 1 UIDVALIDITY 1)` {
+	if status != `* STATUS "Folder With Space" (MESSAGES 0 UNSEEN 0)` {
 		t.Fatalf("status result = %q", status)
 	}
 	if result := readLine(); result != "a003 OK STATUS completed" {
@@ -1460,9 +2078,9 @@ func TestSelectReportsRecentMessages(t *testing.T) {
 		t.Fatalf("login result = %q", result)
 	}
 	writeLine("a002 SELECT INBOX")
-	readLine()
-	if recent := readLine(); recent != "* 1 RECENT" {
-		t.Fatalf("recent response = %q, want %q", recent, "* 1 RECENT")
+	selectLines := readIMAPTaggedReply(&imapTestSession{t: t, conn: clientConn, reader: reader}, "a002")
+	if !slices.Contains(selectLines, "* 1 RECENT") {
+		t.Fatalf("SELECT response = %v, want * 1 RECENT", selectLines)
 	}
 }
 
@@ -1505,6 +2123,16 @@ func TestCreateListAndSelectFolder(t *testing.T) {
 			t.Fatal(writeErr)
 		}
 	}
+	readTaggedReply := func(tag string) []string {
+		var lines []string
+		for {
+			line := readLine()
+			lines = append(lines, line)
+			if strings.HasPrefix(line, tag+" ") {
+				return lines
+			}
+		}
+	}
 
 	readLine()
 	writeLine(fmt.Sprintf("a001 LOGIN %s changeit", testUser))
@@ -1521,7 +2149,7 @@ func TestCreateListAndSelectFolder(t *testing.T) {
 		t.Fatalf("list result = %#v", listLines)
 	}
 	writeLine("a004 SELECT Projects")
-	selectLines := []string{readLine(), readLine(), readLine(), readLine(), readLine()}
+	selectLines := readTaggedReply("a004")
 	if result := selectLines[len(selectLines)-1]; result != "a004 OK [READ-WRITE] SELECT completed" {
 		t.Fatalf("select result = %#v", selectLines)
 	}
@@ -1530,7 +2158,7 @@ func TestCreateListAndSelectFolder(t *testing.T) {
 		t.Fatalf("nested create result = %q", result)
 	}
 	writeLine("a006 SELECT INBOX/Projects/2026")
-	selectLines = []string{readLine(), readLine(), readLine(), readLine(), readLine()}
+	selectLines = readTaggedReply("a006")
 	if result := selectLines[len(selectLines)-1]; result != "a006 OK [READ-WRITE] SELECT completed" {
 		t.Fatalf("nested select result = %#v", selectLines)
 	}
@@ -1539,7 +2167,7 @@ func TestCreateListAndSelectFolder(t *testing.T) {
 		t.Fatalf("rename result = %q", result)
 	}
 	writeLine("a008 SELECT INBOX/Archive/2026")
-	selectLines = []string{readLine(), readLine(), readLine(), readLine(), readLine()}
+	selectLines = readTaggedReply("a008")
 	if result := selectLines[len(selectLines)-1]; result != "a008 OK [READ-WRITE] SELECT completed" {
 		t.Fatalf("renamed select result = %#v", selectLines)
 	}

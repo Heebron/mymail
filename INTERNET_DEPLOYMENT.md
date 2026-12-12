@@ -67,6 +67,13 @@ header. DKIM signing therefore uses the signer for that primary address's
 domain, not the alias domain. Unknown recipients at configured local or alias
 domains are rejected; authenticated users may relay to external domains.
 
+Configure `postmaster@mail.example.com` as a user or alias to an existing
+mailbox. The SMTP server accepts bare `RCPT TO:<postmaster>` by resolving it to
+`postmaster@mail.example.com`; ensure that address routes to a monitored mailbox.
+`VRFY` replies with `252 2.5.0` without disclosing whether a recipient exists.
+EHLO advertises `SIZE`, `8BITMIME`, and `ENHANCEDSTATUSCODES`; AUTH and STARTTLS
+are advertised when available under the active listener's TLS policy.
+
 ## 3. Configure TLS and public listeners
 
 Obtain a publicly trusted certificate whose SAN includes `mail.example.com`,
@@ -121,6 +128,14 @@ The port `25` listener advertises `STARTTLS` when TLS is configured, suppresses
 `AUTH` until TLS is active, and accepts `MAIL` without TLS so that ordinary MX
 delivery continues to work. Inbound transport encryption is opportunistic:
 peers that do not negotiate `STARTTLS` can still send mail, but cannot use AUTH.
+
+MyMail adds `Received:` to accepted SMTP messages and replaces `Return-Path:`
+with the envelope sender on final local delivery. It rejects messages with 100
+or more existing `Received:` headers and drains oversized DATA through its
+terminator before returning 552. IMAP advertises `LITERAL+`, `SASL-IR`,
+`NAMESPACE`, `ID`, `IDLE`, and `UIDPLUS`; when TLS is required, cleartext
+CAPABILITY includes `LOGINDISABLED` and omits AUTH until the connection is
+secured.
 
 The `smtp_listen` submission listener always requires `STARTTLS` before
 authentication or `MAIL`, which is appropriate for `587`. If the TLS-capable
@@ -203,11 +218,19 @@ MTA-STS can be added later for transport-policy reporting and enforcement.
 MyMail currently delivers external recipients directly to their domain's MX
 hosts on TCP port `25`. The direct path:
 
-- Tries MX hosts in preference order.
+- Uses the domain's A/AAAA records as an implicit MX when no MX records exist;
+  a null MX or NXDOMAIN is treated as a permanent delivery failure.
+- Tries MX hosts by preference, randomizing hosts with equal preference.
+- Negotiates `SIZE` and `8BITMIME` with the peer when applicable and refuses
+  messages larger than the peer's advertised limit or 8-bit messages the peer
+  cannot accept.
+- Attempts every recipient before responding. If some succeed and others fail,
+  SMTP DATA is accepted and an RFC 3464 delivery-status report is sent to the
+  envelope sender using a null reverse-path. A message with a null sender is
+  never bounced. Relay remains synchronous and has no durable retry queue.
 - Negotiates opportunistic outbound `STARTTLS` when advertised. Certificate
   verification results are logged but do not prevent delivery; a failed TLS
   handshake causes one reconnect to the same MX in plaintext.
-- Does not provide a durable outbound queue or retry store.
 - Adds DKIM signatures when DKIM is configured.
 
 Direct delivery can be useful for controlled testing, but a new or residential

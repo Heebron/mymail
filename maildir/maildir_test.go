@@ -2,11 +2,14 @@ package maildir
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestMailboxPathIsAbsolute(t *testing.T) {
@@ -235,5 +238,203 @@ func TestDeleteMailboxAndNestedFolders(t *testing.T) {
 	}
 	if err := store.DeleteMailbox("alice/Projects"); !os.IsNotExist(err) {
 		t.Fatalf("delete missing mailbox error = %v, want not-exist", err)
+	}
+}
+
+func TestUIDStatePersistsNextAndValidity(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exists, err := store.MailboxExists("alice"); err != nil || exists {
+		t.Fatalf("new mailbox exists=%t error=%v", exists, err)
+	}
+	if err := store.Ensure("alice"); err != nil {
+		t.Fatal(err)
+	}
+	validity, next, err := store.UIDState("alice")
+	if err != nil || validity == 0 || next != 1 {
+		t.Fatalf("initial UID state = (%d, %d), error=%v", validity, next, err)
+	}
+	if exists, err := store.MailboxExists("alice"); err != nil || !exists {
+		t.Fatalf("created mailbox exists=%t error=%v", exists, err)
+	}
+	message, err := store.Deliver("alice", []byte("Subject: uid state\r\n\r\nbody\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages, err := store.List("alice")
+	if err != nil || len(messages) != 1 || messages[0].UID != 1 {
+		t.Fatalf("listed UID message = %#v error=%v", messages, err)
+	}
+	_, next, err = store.UIDState("alice")
+	if err != nil || next != 2 {
+		t.Fatalf("UIDNEXT after append = %d error=%v, want 2", next, err)
+	}
+	if err := store.DeleteFrom("alice", message); err != nil {
+		t.Fatal(err)
+	}
+	_, next, err = store.UIDState("alice")
+	if err != nil || next != 2 {
+		t.Fatalf("UIDNEXT after expunge = %d error=%v, want 2", next, err)
+	}
+}
+
+func TestUIDValidityChangesAfterMailboxRecreation(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ensure("alice/Projects"); err != nil {
+		t.Fatal(err)
+	}
+	first, _, err := store.UIDState("alice/Projects")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteMailbox("alice/Projects"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ensure("alice/Projects"); err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := store.UIDState("alice/Projects")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == 0 || second == 0 || first == second {
+		t.Fatalf("UIDVALIDITY first=%d second=%d, want a new nonzero value", first, second)
+	}
+}
+
+func TestLegacyUIDListDefaultsValidityToOne(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ensure("alice"); err != nil {
+		t.Fatal(err)
+	}
+	mailbox, err := store.MailboxPath("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := []byte("next\t42\n1\tmessage-key\n")
+	if err := os.WriteFile(filepath.Join(mailbox, uidListFilename), legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	validity, next, err := store.UIDState("alice")
+	if err != nil || validity != 1 || next != 42 {
+		t.Fatalf("legacy UID state = (%d, %d), error=%v", validity, next, err)
+	}
+	data, err := os.ReadFile(filepath.Join(mailbox, uidListFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(data), "validity\t1\nnext\t42\n") {
+		t.Fatalf("migrated UID list = %q", data)
+	}
+}
+
+func TestUIDExhaustionBumpsValidityAndRenumbers(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ensure("alice"); err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.Deliver("alice", []byte("Subject: first\r\n\r\nfirst\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages, err := store.List("alice")
+	if err != nil || len(messages) != 1 {
+		t.Fatalf("first messages = %#v error=%v", messages, err)
+	}
+	validity, _, err := store.UIDState("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailbox, err := store.MailboxPath("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uidList := fmt.Sprintf("validity\t%d\nnext\t4294967295\n4294967294\t%s\n", validity, uidKey(first.Filename))
+	if err := os.WriteFile(filepath.Join(mailbox, uidListFilename), []byte(uidList), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Deliver("alice", []byte("Subject: second\r\n\r\nsecond\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	messages, err = store.List("alice")
+	if err != nil || len(messages) != 2 {
+		t.Fatalf("renumbered messages = %#v error=%v", messages, err)
+	}
+	if messages[0].UID != 1 || messages[1].UID != 2 {
+		t.Fatalf("UIDs after exhaustion = %d, %d, want 1, 2", messages[0].UID, messages[1].UID)
+	}
+	newValidity, next, err := store.UIDState("alice")
+	if err != nil || newValidity == validity || next != 3 {
+		t.Fatalf("UID state after exhaustion = (%d, %d) error=%v, want new validity and next 3", newValidity, next, err)
+	}
+}
+
+func TestSetInternalDateUpdatesMailboxTimestamp(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := store.Deliver("alice", []byte("Subject: dated\r\n\r\nbody\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := time.Date(2026, time.October, 18, 9, 51, 0, 0, time.UTC)
+	if _, err := store.SetInternalDate("alice", message, want); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := store.List("alice")
+	if err != nil || len(messages) != 1 || !messages[0].InternalDate.Equal(want) {
+		t.Fatalf("stored INTERNALDATE = %#v error=%v, want %s", messages, err, want)
+	}
+}
+
+func TestMailboxExistsDistinguishesMissingFolder(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ensure("alice"); err != nil {
+		t.Fatal(err)
+	}
+	if exists, err := store.MailboxExists("alice/Missing"); err != nil || exists {
+		t.Fatalf("missing folder exists=%t error=%v", exists, err)
+	}
+	if err := store.Ensure("alice/Present"); err != nil {
+		t.Fatal(err)
+	}
+	if exists, err := store.MailboxExists("alice/Present"); err != nil || !exists {
+		t.Fatalf("present folder exists=%t error=%v", exists, err)
+	}
+}
+
+func TestUIDStateKeepsUIDNextAtMaximumWithoutWrapping(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ensure("alice"); err != nil {
+		t.Fatal(err)
+	}
+	mailbox, err := store.MailboxPath("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mailbox, uidListFilename), []byte("validity\t1\nnext\t"+strconv.FormatUint(uint64(^uint32(0)), 10)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, next, err := store.UIDState("alice")
+	if err != nil || next != ^uint32(0) {
+		t.Fatalf("maximum UIDNEXT = %d error=%v", next, err)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,6 +45,8 @@ type Store struct {
 	Root  string
 	locks sync.Map // mailbox name -> *sync.RWMutex
 }
+
+var uidValiditySequence atomic.Uint32
 
 // New creates a store and ensures that its root directory exists.
 func New(root string) (*Store, error) {
@@ -113,12 +116,136 @@ func (s *Store) ensureLocked(user string) error {
 	if err != nil {
 		return err
 	}
+	_, statErr := os.Stat(path)
+	newMailbox := os.IsNotExist(statErr)
+	if statErr != nil && !newMailbox {
+		return fmt.Errorf("stat mailbox %q: %w", user, statErr)
+	}
 	for _, dir := range []string{path, filepath.Join(path, "tmp"), filepath.Join(path, "new"), filepath.Join(path, "cur")} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return fmt.Errorf("create mailbox %q: %w", user, err)
 		}
 	}
+	if newMailbox {
+		return saveUIDs(path, make(map[string]uint32), newUIDValidity(), 1)
+	}
 	return nil
+}
+
+// MailboxExists reports whether a mailbox has a complete Maildir layout.
+func (s *Store) MailboxExists(user string) (bool, error) {
+	lock, err := s.mailboxLock(user)
+	if err != nil {
+		return false, err
+	}
+	lock.RLock()
+	defer lock.RUnlock()
+	mailbox, err := s.mailboxPath(user)
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Stat(mailbox)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat mailbox: %w", err)
+	}
+	if !info.IsDir() {
+		return false, nil
+	}
+	for _, directory := range []string{"tmp", "new", "cur"} {
+		info, err := os.Stat(filepath.Join(mailbox, directory))
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("stat mailbox %s: %w", directory, err)
+		}
+		if !info.IsDir() {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// UIDState returns the persisted UIDVALIDITY and UIDNEXT for a mailbox.
+func (s *Store) UIDState(user string) (validity, next uint32, err error) {
+	lock, err := s.mailboxLock(user)
+	if err != nil {
+		return 0, 0, err
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	mailbox, err := s.mailboxPath(user)
+	if err != nil {
+		return 0, 0, err
+	}
+	if _, err := os.Stat(mailbox); err != nil {
+		return 0, 0, err
+	}
+	uidMap, validity, next, changed, err := loadUIDs(mailbox)
+	if err != nil {
+		return 0, 0, err
+	}
+	observeUIDValidity(validity)
+	if uidMapHasMax(uidMap) {
+		validity = newUIDValidity()
+		uidMap, next = renumberUIDMap(uidMap)
+		changed = true
+	}
+	if changed {
+		if err := saveUIDs(mailbox, uidMap, validity, next); err != nil {
+			return 0, 0, err
+		}
+	}
+	return validity, next, nil
+}
+
+// SetInternalDate updates the filesystem timestamp used as IMAP INTERNALDATE.
+func (s *Store) SetInternalDate(user string, message Message, timestamp time.Time) (Message, error) {
+	lock, err := s.mailboxLock(user)
+	if err != nil {
+		return Message{}, err
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	if err := os.Chtimes(message.Path, timestamp, timestamp); err != nil {
+		return Message{}, fmt.Errorf("set message INTERNALDATE: %w", err)
+	}
+	info, err := os.Stat(message.Path)
+	if err != nil {
+		return Message{}, fmt.Errorf("stat message INTERNALDATE: %w", err)
+	}
+	message.InternalDate = info.ModTime()
+	return message, nil
+}
+
+func newUIDValidity() uint32 {
+	value := uint32(time.Now().Unix())
+	if value == 0 {
+		value = 1
+	}
+	for {
+		previous := uidValiditySequence.Load()
+		if value <= previous {
+			value = previous + 1
+			if value == 0 {
+				value = 1
+			}
+		}
+		if uidValiditySequence.CompareAndSwap(previous, value) {
+			return value
+		}
+	}
+}
+
+func observeUIDValidity(value uint32) {
+	for previous := uidValiditySequence.Load(); value > previous; previous = uidValiditySequence.Load() {
+		if uidValiditySequence.CompareAndSwap(previous, value) {
+			return
+		}
+	}
 }
 
 // ListMailboxes returns the child Maildir++ folders belonging to a user.
@@ -281,7 +408,13 @@ func (s *Store) DeleteMailbox(user string) error {
 		return os.ErrNotExist
 	}
 	for _, folder := range folders {
-		if err := os.RemoveAll(filepath.Join(mailbox, folder)); err != nil {
+		folderPath := filepath.Join(mailbox, folder)
+		_, validity, _, _, loadErr := loadUIDs(folderPath)
+		if loadErr != nil {
+			return loadErr
+		}
+		observeUIDValidity(validity)
+		if err := os.RemoveAll(folderPath); err != nil {
 			return fmt.Errorf("delete mailbox: %w", err)
 		}
 	}
@@ -475,20 +608,42 @@ func (s *Store) List(user string) ([]Message, error) {
 	if len(messages) == 0 {
 		return messages, nil
 	}
-	uids, nextUID, changed, err := loadUIDs(mailbox)
+	uids, validity, nextUID, changed, err := loadUIDs(mailbox)
 	if err != nil {
 		return nil, err
+	}
+	observeUIDValidity(validity)
+	needsUID := false
+	maxUID := uint32(0)
+	for _, uid := range uids {
+		if uid > maxUID {
+			maxUID = uid
+		}
+	}
+	for index := range messages {
+		if _, ok := uids[uidKey(messages[index].Filename)]; !ok {
+			needsUID = true
+			break
+		}
+	}
+	if maxUID == ^uint32(0) || (needsUID && nextUID == ^uint32(0)) {
+		validity = newUIDValidity()
+		uids = make(map[string]uint32, len(messages))
+		nextUID = 1
+		changed = true
+		for index := range messages {
+			key := uidKey(messages[index].Filename)
+			uids[key] = nextUID
+			messages[index].UID = nextUID
+			nextUID++
+		}
 	}
 	for index := range messages {
 		key := uidKey(messages[index].Filename)
 		uid, ok := uids[key]
 		if !ok {
 			uid = nextUID
-			if nextUID == ^uint32(0) {
-				nextUID = 1
-			} else {
-				nextUID++
-			}
+			nextUID++
 			uids[key] = uid
 			changed = true
 		}
@@ -498,7 +653,7 @@ func (s *Store) List(user string) ([]Message, error) {
 		return messages[i].UID < messages[j].UID
 	})
 	if changed {
-		if err := saveUIDs(mailbox, uids, nextUID); err != nil {
+		if err := saveUIDs(mailbox, uids, validity, nextUID); err != nil {
 			return nil, err
 		}
 	}
@@ -514,16 +669,20 @@ func uidKey(filename string) string {
 	return filename
 }
 
-func loadUIDs(mailbox string) (map[string]uint32, uint32, bool, error) {
+func loadUIDs(mailbox string) (map[string]uint32, uint32, uint32, bool, error) {
 	data, err := os.ReadFile(filepath.Join(mailbox, uidListFilename))
 	if os.IsNotExist(err) {
-		return make(map[string]uint32), 1, true, nil
+		return make(map[string]uint32), 1, 1, true, nil
 	}
 	if err != nil {
-		return nil, 0, false, fmt.Errorf("read message UIDs: %w", err)
+		return nil, 0, 0, false, fmt.Errorf("read message UIDs: %w", err)
 	}
 	uids := make(map[string]uint32)
+	validity := uint32(1)
 	nextUID := uint32(1)
+	hasValidity := false
+	hasNext := false
+	changed := false
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.SplitN(strings.TrimSpace(line), "\t", 2)
 		if len(fields) != 2 {
@@ -533,6 +692,15 @@ func loadUIDs(mailbox string) (map[string]uint32, uint32, bool, error) {
 			value, parseErr := strconv.ParseUint(fields[1], 10, 32)
 			if parseErr == nil && value > 0 {
 				nextUID = uint32(value)
+				hasNext = true
+			}
+			continue
+		}
+		if fields[0] == "validity" {
+			value, parseErr := strconv.ParseUint(fields[1], 10, 32)
+			if parseErr == nil && value > 0 {
+				validity = uint32(value)
+				hasValidity = true
 			}
 			continue
 		}
@@ -541,16 +709,68 @@ func loadUIDs(mailbox string) (map[string]uint32, uint32, bool, error) {
 			uids[fields[1]] = uint32(value)
 		}
 	}
-	return uids, nextUID, false, nil
+	maxUID := uint32(0)
+	for _, uid := range uids {
+		if uid > maxUID {
+			maxUID = uid
+		}
+	}
+	if maxUID == ^uint32(0) {
+		if nextUID != maxUID {
+			nextUID = maxUID
+			changed = true
+		}
+	} else if nextUID <= maxUID {
+		nextUID = maxUID + 1
+		changed = true
+	}
+	return uids, validity, nextUID, changed || !hasValidity || !hasNext, nil
 }
 
-func saveUIDs(mailbox string, uids map[string]uint32, nextUID uint32) error {
+func uidMapHasMax(uids map[string]uint32) bool {
+	for _, uid := range uids {
+		if uid == ^uint32(0) {
+			return true
+		}
+	}
+	return false
+}
+
+func renumberUIDMap(uids map[string]uint32) (map[string]uint32, uint32) {
+	type uidEntry struct {
+		key string
+		uid uint32
+	}
+	entries := make([]uidEntry, 0, len(uids))
+	for key, uid := range uids {
+		entries = append(entries, uidEntry{key: key, uid: uid})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].uid == entries[j].uid {
+			return entries[i].key < entries[j].key
+		}
+		return entries[i].uid < entries[j].uid
+	})
+	renumbered := make(map[string]uint32, len(entries))
+	for index, entry := range entries {
+		renumbered[entry.key] = uint32(index + 1)
+	}
+	return renumbered, uint32(len(entries) + 1)
+}
+
+func saveUIDs(mailbox string, uids map[string]uint32, validity, nextUID uint32) error {
+	if validity == 0 {
+		validity = 1
+	}
+	if nextUID == 0 {
+		nextUID = 1
+	}
 	keys := make([]string, 0, len(uids))
 	for key := range uids {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
 	var content strings.Builder
+	fmt.Fprintf(&content, "validity\t%d\n", validity)
 	fmt.Fprintf(&content, "next\t%d\n", nextUID)
 	for _, key := range keys {
 		fmt.Fprintf(&content, "%d\t%s\n", uids[key], key)

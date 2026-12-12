@@ -42,8 +42,9 @@ type Resolver func(username string) (mailbox string, ok bool)
 type Authenticator func(username, password string) bool
 
 var (
-	errAuthenticationInvalid   = errors.New("invalid authentication response")
-	errAuthenticationCancelled = errors.New("authentication cancelled")
+	errAuthenticationInvalid      = errors.New("invalid authentication response")
+	errAuthenticationCancelled    = errors.New("authentication cancelled")
+	errAuthenticationUnauthorized = errors.New("authorization identity mismatch")
 )
 
 // Server serves IMAP4rev1 requests backed by a Maildir store.
@@ -387,7 +388,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	if version == "" {
 		version = "devel"
 	}
-	if write("* OK %s MyMail IMAP4rev1 ready (version %s)", s.Hostname, version) != nil {
+	if write("* OK [CAPABILITY %s] %s MyMail IMAP4rev1 ready (version %s)", s.capabilitiesForTLS(tlsActive), s.Hostname, version) != nil {
 		return
 	}
 	var state session
@@ -397,28 +398,51 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		if state.authenticated {
 			maxLineBytes = maxAuthenticatedIMAPLineBytes
 		}
-		line, err := readLimitedLine(reader, maxLineBytes)
+		tag, commandName, commandArgs, err := readCommand(reader, write, commandLimits{
+			lineBytes:          maxLineBytes,
+			literalBytes:       maxLineBytes,
+			appendLiteralBytes: maxAppendLiteralBytes,
+		})
 		if err != nil {
+			if errors.Is(err, errLiteralTooLarge) {
+				if tag != "" {
+					_ = write("%s NO [TOOBIG] literal too large", tag)
+				}
+				continue
+			}
+			if errors.Is(err, errNonSyncLiteralTooLarge) {
+				if tag != "" {
+					_ = write("%s NO [TOOBIG] literal too large", tag)
+				}
+				return
+			}
+			if errors.Is(err, errCommandSyntax) {
+				if tag == "" {
+					_ = write("* BAD invalid command syntax")
+				} else {
+					_ = write("%s BAD invalid command syntax", tag)
+				}
+				continue
+			}
 			if errors.Is(err, errLineTooLong) {
 				_ = write("* BYE command line too long")
+				return
 			}
 			if !errors.Is(err, io.EOF) {
 				s.Logger.Debug("IMAP connection ended", "remote_addr", remoteAddress(conn), "error", err)
 			}
 			return
 		}
-		line = strings.TrimRight(line, "\r\n")
-		if strings.TrimSpace(line) == "" {
+		if tag == "" && commandName == "" && len(commandArgs) == 0 {
 			continue
 		}
-		parts := tokenize(line)
-		if len(parts) < 2 {
+		if tag == "" || commandName == "" {
 			s.Logger.Warn("IMAP invalid action", "remote_addr", remoteAddress(conn))
 			_ = write("* BAD command requires a tag and command")
 			continue
 		}
-		tag, command := parts[0], strings.ToUpper(parts[1])
-		args := parts[2:]
+		command := strings.ToUpper(commandName)
+		args := tokensToStrings(commandArgs)
 		if s.Logger.Enabled(ctx, slog.LevelDebug) {
 			s.Logger.Debug("IMAP action", "remote_addr", remoteAddress(conn), "tag", tag, "command", command, "arguments", imapLogArguments(command, args), "username", state.username,
 				"mailbox", state.mailbox, "authenticated", state.authenticated, "selected", state.selected, "readonly", state.readonly)
@@ -487,11 +511,11 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 					_ = write("* BYE authentication line too long")
 					return
 				}
-				if errors.Is(authErr, errAuthenticationInvalid) || errors.Is(authErr, errAuthenticationCancelled) {
+				if errors.Is(authErr, errAuthenticationInvalid) || errors.Is(authErr, errAuthenticationCancelled) || errors.Is(authErr, errAuthenticationUnauthorized) {
 					if authConnection != nil {
 						if throttleErr := authConnection.Allow(""); throttleErr != nil {
 							if errors.Is(throttleErr, auth.ErrConnectionLimit) {
-								_ = write("%s BYE [AUTHENTICATIONFAILED] too many authentication attempts", tag)
+								_ = write("* BYE [AUTHENTICATIONFAILED] too many authentication attempts")
 								return
 							}
 							_ = write("%s NO [UNAVAILABLE] authentication temporarily unavailable", tag)
@@ -499,11 +523,16 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 						}
 						time.Sleep(authConnection.Failure(""))
 					}
-					message := "invalid credentials"
+					message := "invalid authentication response"
 					if errors.Is(authErr, errAuthenticationCancelled) {
-						message = "authentication cancelled"
+						_ = write("%s BAD authentication cancelled", tag)
+						continue
 					}
-					_ = write("%s NO [AUTHENTICATIONFAILED] %s", tag, message)
+					if errors.Is(authErr, errAuthenticationUnauthorized) {
+						_ = write("%s NO [AUTHENTICATIONFAILED] authorization identity mismatch", tag)
+						continue
+					}
+					_ = write("%s BAD %s", tag, message)
 					continue
 				}
 				return
@@ -520,7 +549,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				_ = write("%s NO authenticate first", tag)
 				continue
 			}
-			if len(args) < 2 {
+			if len(commandArgs) < 2 || commandArgs[len(commandArgs)-1].kind != literalTok {
 				_ = write("%s BAD APPEND requires a mailbox and literal message", tag)
 				continue
 			}
@@ -529,41 +558,58 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				_ = write("%s NO invalid mailbox", tag)
 				continue
 			}
-			literalSize, nonSynchronizing, ok := parseLiteral(args[len(args)-1])
-			if !ok {
-				_ = write("%s BAD APPEND requires a literal message", tag)
+			exists, existsErr := s.Store.MailboxExists(mailbox)
+			if existsErr != nil {
+				_ = write("%s NO mailbox unavailable", tag)
 				continue
 			}
-			if literalSize > maxAppendLiteralBytes {
-				_ = write("%s NO [TOOBIG] APPEND literal too large", tag)
-				if nonSynchronizing {
-					return
-				}
+			if !exists {
+				_ = write("%s NO [TRYCREATE] mailbox does not exist", tag)
 				continue
 			}
-			if !nonSynchronizing {
-				if err := write("+ Ready for literal data"); err != nil {
-					return
+			flags := make(map[byte]bool)
+			var internalDate time.Time
+			hasInternalDate := false
+			validAppendArgs := true
+			for _, optional := range commandArgs[1 : len(commandArgs)-1] {
+				switch optional.kind {
+				case listTok:
+					for _, flagValue := range optional.list {
+						if flag, valid := imapFlag(flagValue.value); valid {
+							flags[flag] = true
+						}
+					}
+				case quotedTok:
+					parsed, parseErr := time.Parse("02-Jan-2006 15:04:05 -0700", optional.value)
+					if parseErr != nil || hasInternalDate {
+						validAppendArgs = false
+					} else {
+						internalDate = parsed
+						hasInternalDate = true
+					}
+				default:
+					validAppendArgs = false
 				}
 			}
-			data := make([]byte, literalSize)
-			if _, err := io.ReadFull(reader, data); err != nil {
-				return
+			if !validAppendArgs {
+				_ = write("%s BAD invalid APPEND flags or date-time", tag)
+				continue
 			}
+			data := []byte(commandArgs[len(commandArgs)-1].value)
 			message, err := s.Store.Deliver(mailbox, data)
 			if err != nil {
 				_ = write("%s NO cannot append message", tag)
 				continue
 			}
-			flags := make(map[byte]bool)
-			for _, value := range args[1 : len(args)-1] {
-				if flag, valid := imapFlag(value); valid {
-					flags[flag] = true
-				}
-			}
 			if len(flags) > 0 {
 				if message, err = s.Store.SetFlags(mailbox, message, flags); err != nil {
 					_ = write("%s NO cannot set appended message flags", tag)
+					continue
+				}
+			}
+			if hasInternalDate {
+				if message, err = s.Store.SetInternalDate(mailbox, message, internalDate); err != nil {
+					_ = write("%s NO cannot set appended message INTERNALDATE", tag)
 					continue
 				}
 			}
@@ -593,7 +639,12 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 					return
 				}
 			}
-			if err := write("%s OK [APPENDUID 1 %d] APPEND completed", tag, uid); err != nil {
+			validity, _, stateErr := s.Store.UIDState(mailbox)
+			if stateErr != nil {
+				_ = write("%s NO cannot read mailbox UID state", tag)
+				continue
+			}
+			if err := write("%s OK [APPENDUID %d %d] APPEND completed", tag, validity, uid); err != nil {
 				return
 			}
 		case "LOGOUT":
@@ -602,7 +653,11 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			}
 			return
 		case "ID":
-			if write("* ID NIL") != nil || write("%s OK ID completed", tag) != nil {
+			version := s.Version
+			if version == "" {
+				version = "devel"
+			}
+			if write("* ID (\"name\" %s \"version\" %s)", quoteIMAPString("MyMail"), quoteIMAPString(version)) != nil || write("%s OK ID completed", tag) != nil {
 				return
 			}
 		case "IDLE":
@@ -610,34 +665,37 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				_ = write("%s NO authenticate first", tag)
 				continue
 			}
-			if !state.selected {
-				_ = write("%s BAD select a mailbox first", tag)
-				continue
+			var knownMessages []maildir.Message
+			if state.selected {
+				var listErr error
+				knownMessages, listErr = s.Store.List(state.mailbox)
+				if listErr != nil {
+					_ = write("%s NO cannot monitor mailbox", tag)
+					continue
+				}
+				s.refreshRecent(&state, knownMessages)
 			}
-			knownMessages, listErr := s.Store.List(state.mailbox)
-			if listErr != nil {
-				_ = write("%s NO cannot monitor mailbox", tag)
-				continue
-			}
-			s.refreshRecent(&state, knownMessages)
 			if err := write("+ idling"); err != nil {
 				return
 			}
 			selectedMessageCount := state.exists
-			var syncErr error
-			var added bool
-			knownMessages, syncErr, added = syncSequenceAndNotify(&state, knownMessages, write, true)
-			if syncErr != nil {
-				return
-			}
-			knownMessagesByUID := idleMessagesByUID(knownMessages)
-			if added {
-				if err := write("* %d RECENT", countRecent(knownMessages, state.recent)); err != nil {
+			var knownMessagesByUID map[uint32]idleMessage
+			if state.selected {
+				var syncErr error
+				var added bool
+				knownMessages, syncErr, added = syncSequenceAndNotify(&state, knownMessages, write, true)
+				if syncErr != nil {
 					return
 				}
-			} else if len(knownMessages) != selectedMessageCount {
-				if err := write("* %d EXISTS", len(knownMessages)); err != nil || write("* %d RECENT", countRecent(knownMessages, state.recent)) != nil {
-					return
+				knownMessagesByUID = idleMessagesByUID(knownMessages)
+				if added {
+					if err := write("* %d RECENT", countRecent(knownMessages, state.recent)); err != nil {
+						return
+					}
+				} else if len(knownMessages) != selectedMessageCount {
+					if err := write("* %d EXISTS", len(knownMessages)); err != nil || write("* %d RECENT", countRecent(knownMessages, state.recent)) != nil {
+						return
+					}
 				}
 			}
 			type idleRead struct {
@@ -671,6 +729,9 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 					}
 					readLine()
 				case <-ticker.C:
+					if !state.selected {
+						continue
+					}
 					messages, listErr := s.Store.List(state.mailbox)
 					if listErr != nil {
 						continue
@@ -693,6 +754,10 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			}
 			s.listMailboxes(tag, args, &state, writer, command)
 		case "NAMESPACE":
+			if !state.authenticated {
+				_ = write("%s NO authenticate first", tag)
+				continue
+			}
 			if write("* NAMESPACE ((\"\" \".\")) NIL NIL") != nil || write("%s OK NAMESPACE completed", tag) != nil {
 				return
 			}
@@ -721,12 +786,38 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			state.recent = s.claimRecent(mailbox, messages)
 			state.sequenceReady = false
 			messages = syncSequence(&state, messages)
-			if write("* %d EXISTS", len(messages)) != nil || write("* %d RECENT", countRecent(messages, state.recent)) != nil || write("* OK [UIDVALIDITY 1] mailbox selected") != nil || write("* OK [UIDNEXT %d] next uid", nextUID(messages)) != nil || write("%s OK [%s] %s completed", tag, map[bool]string{true: "READ-ONLY", false: "READ-WRITE"}[state.readonly], command) != nil {
+			validity, next, stateErr := s.Store.UIDState(mailbox)
+			if stateErr != nil {
+				_ = write("%s NO cannot read mailbox UID state", tag)
+				state.selected = false
+				continue
+			}
+			permanentFlags := `\Answered \Flagged \Deleted \Seen \Draft`
+			if state.readonly {
+				permanentFlags = ""
+			}
+			unseen := 0
+			for index, message := range messages {
+				if !message.Flags['S'] {
+					unseen = index + 1
+					break
+				}
+			}
+			if write("* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\Recent)") != nil || write("* OK [PERMANENTFLAGS (%s)] permanent flags", permanentFlags) != nil || write("* %d EXISTS", len(messages)) != nil || write("* %d RECENT", countRecent(messages, state.recent)) != nil || write("* OK [UNSEEN %d] first unseen message", unseen) != nil || write("* OK [UIDVALIDITY %d] mailbox selected", validity) != nil || write("* OK [UIDNEXT %d] next uid", next) != nil || write("%s OK [%s] %s completed", tag, map[bool]string{true: "READ-ONLY", false: "READ-WRITE"}[state.readonly], command) != nil {
 				return
 			}
 		case "STATUS":
-			if !state.authenticated || len(args) < 2 {
+			if !state.authenticated {
 				_ = write("%s NO authenticate first", tag)
+				continue
+			}
+			if len(args) < 2 {
+				_ = write("%s BAD STATUS requires a mailbox and item list", tag)
+				continue
+			}
+			items, valid := parseStatusItems(args[1:])
+			if !valid {
+				_ = write("%s BAD invalid STATUS item list", tag)
 				continue
 			}
 			mailbox, ok := resolveMailbox(state.rootMailbox, args[0])
@@ -739,8 +830,27 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				_ = write("%s NO mailbox unavailable", tag)
 				continue
 			}
-			unseen := countUnseen(messages)
-			if write("* STATUS %s (MESSAGES %d RECENT %d UNSEEN %d UIDNEXT %d UIDVALIDITY 1)", quoteIMAPString(args[0]), len(messages), countRecent(messages), unseen, nextUID(messages)) != nil || write("%s OK STATUS completed", tag) != nil {
+			validity, next, err := s.Store.UIDState(mailbox)
+			if err != nil {
+				_ = write("%s NO mailbox UID state unavailable", tag)
+				continue
+			}
+			values := make([]string, 0, len(items))
+			for _, item := range items {
+				switch item {
+				case "MESSAGES":
+					values = append(values, fmt.Sprintf("MESSAGES %d", len(messages)))
+				case "RECENT":
+					values = append(values, fmt.Sprintf("RECENT %d", countRecent(messages)))
+				case "UNSEEN":
+					values = append(values, fmt.Sprintf("UNSEEN %d", countUnseen(messages)))
+				case "UIDNEXT":
+					values = append(values, fmt.Sprintf("UIDNEXT %d", next))
+				case "UIDVALIDITY":
+					values = append(values, fmt.Sprintf("UIDVALIDITY %d", validity))
+				}
+			}
+			if write("* STATUS %s (%s)", quoteIMAPString(args[0]), strings.Join(values, " ")) != nil || write("%s OK STATUS completed", tag) != nil {
 				return
 			}
 		case "FETCH":
@@ -832,8 +942,17 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				continue
 			}
 			mailbox, ok := resolveMailbox(state.rootMailbox, args[0])
-			if !ok || mailbox == state.rootMailbox {
+			if !ok {
 				_ = write("%s NO invalid mailbox", tag)
+				continue
+			}
+			exists, existsErr := s.Store.MailboxExists(mailbox)
+			if existsErr != nil {
+				_ = write("%s NO mailbox unavailable", tag)
+				continue
+			}
+			if exists {
+				_ = write("%s NO [ALREADYEXISTS] mailbox already exists", tag)
 				continue
 			}
 			if err := s.Store.Ensure(mailbox); err != nil {
@@ -878,8 +997,8 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			}
 			oldMailbox, oldOK := resolveMailbox(state.rootMailbox, args[0])
 			newMailbox, newOK := resolveMailbox(state.rootMailbox, args[1])
-			if !oldOK || !newOK || oldMailbox == state.rootMailbox || newMailbox == state.rootMailbox {
-				_ = write("%s NO cannot rename INBOX or invalid mailbox", tag)
+			if !oldOK || !newOK || newMailbox == state.rootMailbox {
+				_ = write("%s NO cannot rename to INBOX or invalid mailbox", tag)
 				continue
 			}
 			if oldMailbox == newMailbox {
@@ -888,7 +1007,12 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				}
 				continue
 			}
-			if err := s.Store.RenameMailbox(oldMailbox, newMailbox); err != nil {
+			if oldMailbox == state.rootMailbox {
+				if err := s.renameInbox(oldMailbox, newMailbox); err != nil {
+					_ = write("%s NO cannot rename INBOX", tag)
+					continue
+				}
+			} else if err := s.Store.RenameMailbox(oldMailbox, newMailbox); err != nil {
 				_ = write("%s NO cannot rename mailbox", tag)
 				continue
 			}
@@ -965,6 +1089,10 @@ func imapLogArguments(command string, args []string) []string {
 		for index := 1; index < len(logged); index++ {
 			logged[index] = "[REDACTED]"
 		}
+	case "APPEND":
+		if len(logged) > 0 {
+			logged[len(logged)-1] = "[LITERAL REDACTED]"
+		}
 	}
 	return logged
 }
@@ -977,7 +1105,7 @@ func (s *Server) authenticateSession(tag, username, password string, state *sess
 	if authConnection != nil {
 		if err := authConnection.Allow(username); err != nil {
 			if errors.Is(err, auth.ErrConnectionLimit) {
-				_ = write("%s BYE [AUTHENTICATIONFAILED] too many authentication attempts", tag)
+				_ = write("* BYE [AUTHENTICATIONFAILED] too many authentication attempts")
 				return false, err
 			}
 			_ = write("%s NO [UNAVAILABLE] authentication temporarily unavailable", tag)
@@ -1016,14 +1144,33 @@ func (s *Server) capabilities() string {
 }
 
 func (s *Server) capabilitiesForTLS(tlsActive bool) string {
-	capability := "IMAP4rev1 NAMESPACE ID IDLE APPEND UIDPLUS"
-	if !s.RequireSTARTTLS || tlsActive {
+	capability := "IMAP4rev1 LITERAL+ SASL-IR NAMESPACE ID IDLE UIDPLUS"
+	if s.Authenticate != nil && (!s.RequireSTARTTLS || tlsActive) {
 		capability += " AUTH=PLAIN AUTH=LOGIN"
+	} else {
+		capability += " LOGINDISABLED"
 	}
 	if s.startTLSConfig() != nil && !tlsActive {
 		capability += " STARTTLS"
 	}
 	return capability
+}
+
+func parseStatusItems(args []string) ([]string, bool) {
+	if len(args) < 3 || args[0] != "(" || args[len(args)-1] != ")" {
+		return nil, false
+	}
+	var items []string
+	for _, value := range args[1 : len(args)-1] {
+		item := strings.ToUpper(value)
+		switch item {
+		case "MESSAGES", "RECENT", "UIDNEXT", "UIDVALIDITY", "UNSEEN":
+			items = append(items, item)
+		default:
+			return nil, false
+		}
+	}
+	return items, len(items) > 0
 }
 
 func resolveMailbox(root, name string) (string, bool) {
@@ -1062,6 +1209,12 @@ func (s *Server) listMailboxes(tag string, args []string, state *session, writer
 		_ = writer.Flush()
 		return
 	}
+	if args[0] == "" && args[1] == "" {
+		_, _ = fmt.Fprintf(writer, `* %s (\Noselect) "." ""`+"\r\n", command)
+		_, _ = fmt.Fprintf(writer, "%s OK %s completed\r\n", tag, command)
+		_ = writer.Flush()
+		return
+	}
 	folders, err := s.Store.ListMailboxes(state.rootMailbox)
 	if err != nil {
 		_, _ = fmt.Fprintf(writer, "%s NO mailbox unavailable\r\n", tag)
@@ -1072,7 +1225,7 @@ func (s *Server) listMailboxes(tag string, args []string, state *session, writer
 	for _, folder := range folders {
 		names = append(names, folder)
 	}
-	pattern := args[len(args)-1]
+	pattern := args[0] + args[1]
 	for _, name := range names {
 		if !matchesMailboxPattern(name, pattern) {
 			continue
@@ -1084,7 +1237,7 @@ func (s *Server) listMailboxes(tag string, args []string, state *session, writer
 				break
 			}
 		}
-		if _, err := fmt.Fprintf(writer, "* %s (%s) \".\" \"%s\"\r\n", command, attribute, name); err != nil {
+		if _, err := fmt.Fprintf(writer, "* %s (%s) \".\" %s\r\n", command, attribute, quoteIMAPString(name)); err != nil {
 			return
 		}
 	}
@@ -1116,7 +1269,10 @@ func matchesMailboxPattern(name, pattern string) bool {
 func readAuthentication(mechanism, initial string, reader *bufio.Reader, write func(string, ...any) error) (string, string, error) {
 	switch strings.ToUpper(mechanism) {
 	case "PLAIN":
-		if initial == "" || initial == "=" {
+		if initial == "*" {
+			return "", "", errAuthenticationCancelled
+		}
+		if initial == "" {
 			if err := write("+ "); err != nil {
 				return "", "", err
 			}
@@ -1126,6 +1282,9 @@ func readAuthentication(mechanism, initial string, reader *bufio.Reader, write f
 				return "", "", err
 			}
 		}
+		if initial == "=" {
+			return "", "", errAuthenticationInvalid
+		}
 		decoded, err := base64.StdEncoding.DecodeString(initial)
 		if err != nil {
 			return "", "", errAuthenticationInvalid
@@ -1134,17 +1293,24 @@ func readAuthentication(mechanism, initial string, reader *bufio.Reader, write f
 		if len(parts) != 3 || parts[1] == "" {
 			return "", "", errAuthenticationInvalid
 		}
+		if parts[0] != "" && parts[0] != parts[1] {
+			return "", "", errAuthenticationUnauthorized
+		}
 		return parts[1], parts[2], nil
 	case "LOGIN":
-		if initial != "" {
-			return "", "", errAuthenticationInvalid
+		if initial == "*" {
+			return "", "", errAuthenticationCancelled
 		}
-		if err := write("+ VXNlcm5hbWU6"); err != nil {
-			return "", "", err
-		}
-		encodedUsername, err := readAuthenticationResponse(reader)
-		if err != nil {
-			return "", "", err
+		encodedUsername := initial
+		if initial == "" {
+			if err := write("+ VXNlcm5hbWU6"); err != nil {
+				return "", "", err
+			}
+			var err error
+			encodedUsername, err = readAuthenticationResponse(reader)
+			if err != nil {
+				return "", "", err
+			}
 		}
 		username, err := base64.StdEncoding.DecodeString(encodedUsername)
 		if err != nil || len(username) == 0 {
@@ -1214,6 +1380,12 @@ func (s *Server) fetch(tag string, args []string, state *session, writer *bufio.
 		_ = writer.Flush()
 		return
 	}
+	items, err := parseFetchItems(args[1:])
+	if err != nil {
+		fmt.Fprintf(writer, "%s BAD invalid FETCH data items\r\n", tag)
+		_ = writer.Flush()
+		return
+	}
 	messages, err := s.Store.List(state.mailbox)
 	if err != nil {
 		fmt.Fprintf(writer, "%s NO mailbox unavailable\r\n", tag)
@@ -1226,90 +1398,115 @@ func (s *Server) fetch(tag string, args []string, state *session, writer *bufio.
 	if added {
 		fmt.Fprintf(writer, "* %d EXISTS\r\n", len(messages))
 	}
-	requested := strings.ToUpper(strings.Join(args[1:], " "))
-	if requested == "" {
-		requested = "FLAGS BODY[]"
-	}
-	includeUID := uid || strings.Contains(requested, "UID")
-	bodyRequested := strings.Contains(requested, "BODY[") || strings.Contains(requested, "BODY.PEEK[") || strings.Contains(requested, "RFC822")
-	structureRequested := strings.Contains(requested, "BODYSTRUCTURE")
-	envelopeRequested := strings.Contains(requested, "ENVELOPE")
 	numbers := sequenceNumbers(args[0], len(messages))
 	if uid {
 		numbers = uidMessageNumbers(args[0], messages)
+	}
+	requestedUID := false
+	requestedFlags := false
+	dataRequested := false
+	markSeen := false
+	for _, item := range items {
+		requestedUID = requestedUID || item.kind == fetchUID
+		requestedFlags = requestedFlags || item.kind == fetchFlags
+		if item.kind == fetchEnvelopeItem || item.kind == fetchBodyStructureItem || item.kind == fetchBodySection || item.kind == fetchRFC822 || item.kind == fetchRFC822Header || item.kind == fetchRFC822Text {
+			dataRequested = true
+		}
+		if item.markSeen || item.kind == fetchRFC822 || item.kind == fetchRFC822Text {
+			markSeen = true
+		}
 	}
 	for _, number := range numbers {
 		message := messages[number-1]
 		if message.UID == 0 {
 			continue
 		}
-		bodySections := []fetchBodySection(nil)
+		recent := messageIsRecent(message, state.recent)
 		var data []byte
-		dataLoaded := false
-		if bodyRequested || structureRequested || envelopeRequested {
+		if dataRequested {
 			var readErr error
 			data, readErr = s.Store.Read(message)
 			if readErr != nil {
 				continue
 			}
-			dataLoaded = true
-			if bodyRequested {
-				bodySections = parseFetchBodySections(requested, data)
-			}
 		}
-		markSeen := false
-		for _, section := range bodySections {
-			if section.markSeen {
-				markSeen = true
-				break
-			}
-		}
+		seenChanged := false
 		if markSeen && !message.Flags['S'] && !state.readonly {
 			if updated, updateErr := s.Store.SetFlags(state.mailbox, message, addFlag(message.Flags, 'S', true)); updateErr == nil {
 				message = updated
 				messages[number-1] = updated
+				seenChanged = true
 			}
 		}
-		flags := formatMessageFlags(message, messageIsRecent(message, state.recent))
-		if bodyRequested || structureRequested || envelopeRequested {
-			fmt.Fprintf(writer, "* %d FETCH (", number)
-			if includeUID {
-				fmt.Fprintf(writer, "UID %d ", message.UID)
-			}
-			fmt.Fprintf(writer, "FLAGS (%s)", flags)
-			if strings.Contains(requested, "INTERNALDATE") {
-				fmt.Fprintf(writer, " INTERNALDATE %s", quoteIMAPString(message.InternalDate.UTC().Format("02-Jan-2006 15:04:05 -0700")))
-			}
-			size := message.Size
-			if dataLoaded {
-				size = int64(len(data))
-			}
-			fmt.Fprintf(writer, " RFC822.SIZE %d", size)
-			if structureRequested {
-				fmt.Fprintf(writer, " BODYSTRUCTURE %s", fetchBodyStructure(data))
-			}
-			if envelopeRequested {
-				fmt.Fprintf(writer, " ENVELOPE %s", fetchEnvelope(data))
-			}
-			for _, section := range bodySections {
-				fmt.Fprintf(writer, " %s {%d}\r\n", section.label, len(section.data))
-				_, _ = writer.Write(section.data)
-			}
-			fmt.Fprint(writer, ")\r\n")
-		} else {
-			fmt.Fprintf(writer, "* %d FETCH (", number)
-			if includeUID {
-				fmt.Fprintf(writer, "UID %d ", message.UID)
-			}
-			size := message.Size
-			if data, readErr := s.Store.Read(message); readErr == nil {
-				size = int64(len(data))
-			}
-			fmt.Fprintf(writer, "FLAGS (%s) RFC822.SIZE %d INTERNALDATE \"%s\")\r\n", flags, size, message.InternalDate.UTC().Format("02-Jan-2006 15:04:05 -0700"))
+		flags := formatMessageFlags(message, recent)
+		parts := make([]fetchResponsePart, 0, len(items)+2)
+		if uid && !requestedUID {
+			parts = append(parts, fetchResponsePart{value: fmt.Sprintf("UID %d", message.UID)})
 		}
+		if seenChanged && !requestedFlags {
+			parts = append(parts, fetchResponsePart{value: fmt.Sprintf("FLAGS (%s)", flags)})
+		}
+		for _, item := range items {
+			switch item.kind {
+			case fetchFlags:
+				parts = append(parts, fetchResponsePart{value: fmt.Sprintf("FLAGS (%s)", flags)})
+			case fetchInternalDate:
+				parts = append(parts, fetchResponsePart{value: "INTERNALDATE " + quoteIMAPString(message.InternalDate.UTC().Format("02-Jan-2006 15:04:05 -0700"))})
+			case fetchRFC822Size:
+				parts = append(parts, fetchResponsePart{value: fmt.Sprintf("RFC822.SIZE %d", message.Size)})
+			case fetchUID:
+				parts = append(parts, fetchResponsePart{value: fmt.Sprintf("UID %d", message.UID)})
+			case fetchEnvelopeItem:
+				parts = append(parts, fetchResponsePart{value: "ENVELOPE " + fetchEnvelope(data)})
+			case fetchBodyStructureItem:
+				structure := fetchBodyStructure(data)
+				if item.label == "BODY" {
+					structure = fetchBody(data)
+				}
+				parts = append(parts, fetchResponsePart{value: item.label + " " + structure})
+			case fetchRFC822:
+				parts = append(parts, fetchResponsePart{label: item.label, data: data, literal: true})
+			case fetchRFC822Header, fetchRFC822Text:
+				section := "HEADER"
+				if item.kind == fetchRFC822Text {
+					section = "TEXT"
+				}
+				parts = append(parts, fetchResponsePart{label: item.label, data: bodySectionData(section, data), literal: true})
+			case fetchBodySection:
+				sectionData := bodySectionData(item.section, data)
+				if item.partial {
+					sectionData = partialFetchData(sectionData, item.offset, item.count)
+				}
+				parts = append(parts, fetchResponsePart{label: item.label, data: sectionData, literal: true})
+			}
+		}
+		fmt.Fprintf(writer, "* %d FETCH (", number)
+		for index, part := range parts {
+			if index > 0 {
+				fmt.Fprint(writer, " ")
+			}
+			if part.literal {
+				fmt.Fprintf(writer, "%s {%d}\r\n", part.label, len(part.data))
+				_, _ = writer.Write(part.data)
+			} else {
+				fmt.Fprint(writer, part.value)
+			}
+		}
+		fmt.Fprint(writer, ")\r\n")
 	}
 	fmt.Fprintf(writer, "%s OK FETCH completed\r\n", tag)
 	_ = writer.Flush()
+}
+
+func partialFetchData(data []byte, offset, count int) []byte {
+	if offset >= len(data) || count == 0 {
+		return []byte{}
+	}
+	end := len(data)
+	if count < len(data)-offset {
+		end = offset + count
+	}
+	return data[offset:end]
 }
 
 func fetchBodyStructure(data []byte) string {
@@ -1318,6 +1515,49 @@ func fetchBodyStructure(data []byte) string {
 		return `("TEXT" "PLAIN" NIL NIL NIL "7BIT" 0 0 NIL NIL NIL NIL)`
 	}
 	return formatMIMEBodyStructure(entity)
+}
+
+func fetchBody(data []byte) string {
+	entity, err := rootMIMEEntity(data)
+	if err != nil {
+		return `("TEXT" "PLAIN" NIL NIL NIL "7BIT" 0 0)`
+	}
+	return formatMIMEBody(entity)
+}
+
+func formatMIMEBody(entity mimeEntity) string {
+	mediaType, params, err := mime.ParseMediaType(entity.header.Get("Content-Type"))
+	if err != nil || mediaType == "" {
+		mediaType = "text/plain"
+		params = nil
+	}
+	typeName, subtype, ok := strings.Cut(strings.ToUpper(mediaType), "/")
+	if !ok || typeName == "" || subtype == "" {
+		typeName, subtype = "TEXT", "PLAIN"
+	}
+	if typeName == "MULTIPART" {
+		parts := multipartEntities(entity, params["boundary"])
+		structure := make([]string, 0, len(parts)+1)
+		for _, part := range parts {
+			structure = append(structure, formatMIMEBody(part))
+		}
+		structure = append(structure, quoteIMAPString(subtype))
+		return "(" + strings.Join(structure, " ") + ")"
+	}
+	encoding := strings.ToUpper(strings.TrimSpace(entity.header.Get("Content-Transfer-Encoding")))
+	if encoding == "" {
+		encoding = "7BIT"
+	}
+	values := []string{
+		quoteIMAPString(typeName), quoteIMAPString(subtype), formatMIMEParameters(params),
+		imapHeaderValue(entity.header.Get("Content-ID")),
+		imapHeaderValue(entity.header.Get("Content-Description")), quoteIMAPString(encoding),
+		strconv.Itoa(len(entity.body)),
+	}
+	if typeName == "TEXT" {
+		values = append(values, strconv.Itoa(messageLines(entity.body)))
+	}
+	return "(" + strings.Join(values, " ") + ")"
 }
 
 type mimeEntity struct {
@@ -1549,65 +1789,6 @@ func envelopeAddresses(value string) string {
 	return "(" + strings.Join(result, " ") + ")"
 }
 
-type fetchBodySection struct {
-	label    string
-	data     []byte
-	peek     bool
-	markSeen bool
-}
-
-func parseFetchBodySections(requested string, data []byte) []fetchBodySection {
-	upper := strings.ToUpper(requested)
-	sections := make([]fetchBodySection, 0, 2)
-	for index := 0; index < len(upper); {
-		if strings.HasPrefix(upper[index:], "BODY.PEEK[") || strings.HasPrefix(upper[index:], "BODY[") {
-			peek := strings.HasPrefix(upper[index:], "BODY.PEEK[")
-			open := index + len("BODY")
-			if peek {
-				open += len(".PEEK")
-			}
-			closeIdx := strings.IndexByte(upper[open:], ']')
-			if closeIdx < 0 {
-				break
-			}
-			closeIdx += open
-			section := requested[open+1 : closeIdx]
-			sections = append(sections, fetchBodySection{
-				label:    "BODY[" + upper[open+1:closeIdx] + "]",
-				data:     bodySectionData(section, data),
-				peek:     peek,
-				markSeen: !peek && bodySectionMarksSeen(section),
-			})
-			index = closeIdx + 1
-			continue
-		}
-		if strings.HasPrefix(upper[index:], "RFC822") {
-			end := index + len("RFC822")
-			for end < len(upper) && (upper[end] == '.' || (upper[end] >= 'A' && upper[end] <= 'Z')) {
-				end++
-			}
-			label := upper[index:end]
-			if label != "RFC822.SIZE" {
-				section := strings.TrimPrefix(label, "RFC822.")
-				sections = append(sections, fetchBodySection{label: label, data: bodySectionData(section, data), markSeen: bodySectionMarksSeen(section)})
-			}
-			index = end
-			continue
-		}
-		index++
-	}
-	return sections
-}
-
-func bodySectionMarksSeen(section string) bool {
-	switch strings.ToUpper(strings.TrimSpace(section)) {
-	case "", "1", "TEXT", "RFC822", "RFC822.TEXT":
-		return true
-	default:
-		return false
-	}
-}
-
 func bodySectionData(section string, data []byte) []byte {
 	section = strings.TrimSpace(section)
 	if isMIMEPartSection(section) {
@@ -1765,8 +1946,23 @@ func selectedHeaderFields(header, lineEnding []byte, fields map[string]bool, neg
 }
 
 func (s *Server) storeFlags(tag string, args []string, state *session, write func(string, ...any) error, uid bool) {
-	if len(args) < 3 || state.readonly {
-		_ = write("%s NO mailbox is read-only or STORE arguments are incomplete", tag)
+	if len(args) < 4 {
+		_ = write("%s BAD STORE requires a sequence, operation, and flag list", tag)
+		return
+	}
+	operation := strings.ToUpper(args[1])
+	silent := strings.HasSuffix(operation, ".SILENT")
+	operation = strings.TrimSuffix(operation, ".SILENT")
+	if operation != "FLAGS" && operation != "+FLAGS" && operation != "-FLAGS" {
+		_ = write("%s BAD invalid STORE operation", tag)
+		return
+	}
+	if args[2] != "(" || args[len(args)-1] != ")" {
+		_ = write("%s BAD STORE requires a parenthesized flag list", tag)
+		return
+	}
+	if state.readonly {
+		_ = write("%s NO mailbox is read-only", tag)
 		return
 	}
 	messages, err := s.Store.List(state.mailbox)
@@ -1782,10 +1978,7 @@ func (s *Server) storeFlags(tag string, args []string, state *session, write fun
 			return
 		}
 	}
-	operation := strings.ToUpper(args[1])
-	silent := strings.HasSuffix(operation, ".SILENT")
-	operation = strings.TrimSuffix(operation, ".SILENT")
-	values := strings.Fields(strings.Trim(strings.Join(args[2:], " "), "()"))
+	values := args[3 : len(args)-1]
 	numbers := sequenceNumbers(args[0], len(messages))
 	if uid {
 		numbers = uidMessageNumbers(args[0], messages)
@@ -1825,6 +2018,38 @@ func (s *Server) storeFlags(tag string, args []string, state *session, write fun
 }
 
 func (s *Server) search(tag string, args []string, state *session, write func(string, ...any) error, uid bool) {
+	if len(args) == 0 {
+		_ = write("%s BAD SEARCH requires criteria", tag)
+		return
+	}
+	charset := "US-ASCII"
+	if strings.EqualFold(args[0], "CHARSET") {
+		if len(args) < 3 {
+			_ = write("%s BAD SEARCH CHARSET requires a charset and criteria", tag)
+			return
+		}
+		charset = strings.ToUpper(args[1])
+		args = args[2:]
+	}
+	if charset != "US-ASCII" && charset != "UTF-8" {
+		_ = write("%s NO [BADCHARSET (US-ASCII UTF-8)] unsupported search charset", tag)
+		return
+	}
+	if charset == "US-ASCII" {
+		for _, criterion := range args {
+			for _, value := range criterion {
+				if value > 0x7f {
+					_ = write("%s NO [BADCHARSET (US-ASCII UTF-8)] search text is not US-ASCII", tag)
+					return
+				}
+			}
+		}
+	}
+	expression, err := parseSearchKeys(args)
+	if err != nil {
+		_ = write("%s BAD invalid SEARCH criteria", tag)
+		return
+	}
 	messages, err := s.Store.List(state.mailbox)
 	if err != nil {
 		_ = write("%s NO mailbox unavailable", tag)
@@ -1838,42 +2063,27 @@ func (s *Server) search(tag string, args []string, state *session, write func(st
 			return
 		}
 	}
-	criteriaArgs := args
-	var uidSet map[uint32]bool
-	if uid {
-		criteriaArgs = nil
-		for index := 0; index < len(args); index++ {
-			if strings.EqualFold(args[index], "UID") && index+1 < len(args) {
-				uidSet = make(map[uint32]bool)
-				for _, number := range uidMessageNumbers(args[index+1], messages) {
-					uidSet[messages[number-1].UID] = true
-				}
-				index++
-				continue
-			}
-			criteriaArgs = append(criteriaArgs, args[index])
+	var uidMax uint32
+	for _, message := range messages {
+		if message.UID > uidMax {
+			uidMax = message.UID
 		}
 	}
-	criteria := strings.ToUpper(strings.Join(criteriaArgs, " "))
 	var result []string
 	for index, message := range messages {
 		if message.UID == 0 {
 			continue
 		}
-		include := criteria == "" || criteria == "ALL"
-		if uidSet != nil {
-			include = uidSet[message.UID]
+		match := &searchMessage{
+			store:       s.Store,
+			mailbox:     state.mailbox,
+			message:     message,
+			sequence:    index + 1,
+			sequenceMax: len(messages),
+			uidMax:      uidMax,
+			recent:      state.recent,
 		}
-		if strings.Contains(criteria, "UNSEEN") {
-			include = include && !message.Flags['S']
-		}
-		if strings.Contains(criteria, "SEEN") && !strings.Contains(criteria, "UNSEEN") {
-			include = include && message.Flags['S']
-		}
-		if strings.Contains(criteria, "DELETED") {
-			include = include && message.Flags['D']
-		}
-		if include {
+		if expression.matches(match, uid) {
 			if uid {
 				result = append(result, strconv.FormatUint(uint64(message.UID), 10))
 			} else {
@@ -1900,6 +2110,15 @@ func (s *Server) copy(tag string, args []string, state *session, write func(stri
 			return
 		}
 	}
+	destinationExists, existsErr := s.Store.MailboxExists(destinationMailbox)
+	if existsErr != nil {
+		_ = write("%s NO destination mailbox unavailable", tag)
+		return
+	}
+	if !destinationExists {
+		_ = write("%s NO [TRYCREATE] destination mailbox does not exist", tag)
+		return
+	}
 	messages, err := s.Store.List(state.mailbox)
 	if err != nil {
 		_ = write("%s NO mailbox unavailable", tag)
@@ -1917,69 +2136,178 @@ func (s *Server) copy(tag string, args []string, state *session, write func(stri
 	if uid {
 		selected = uidMessageNumbers(args[0], messages)
 	}
-	var source []int
+	var sourceUIDs []int
+	var sourceMessages []maildir.Message
 	for _, number := range selected {
 		if messages[number-1].UID == 0 {
 			continue
 		}
-		if uid {
-			source = append(source, int(messages[number-1].UID))
-		} else {
-			source = append(source, number)
-		}
+		sourceUIDs = append(sourceUIDs, int(messages[number-1].UID))
+		sourceMessages = append(sourceMessages, messages[number-1])
 	}
-	var destination []int
-	for _, number := range selected {
-		if messages[number-1].UID == 0 {
-			continue
+	copiedMessages, copyErr := copyMessagesAtomically(sourceMessages, func(source maildir.Message) (maildir.Message, error) {
+		data, err := s.Store.Read(source)
+		if err != nil {
+			return maildir.Message{}, err
 		}
-		data, readErr := s.Store.Read(messages[number-1])
-		if readErr != nil {
-			_ = write("%s NO cannot read message", tag)
-			return
+		copied, err := s.Store.Deliver(destinationMailbox, data)
+		if err != nil {
+			return maildir.Message{}, err
 		}
-		copied, deliverErr := s.Store.Deliver(destinationMailbox, data)
-		if deliverErr != nil {
-			_ = write("%s NO cannot copy message", tag)
-			return
-		}
-		if len(messages[number-1].Flags) > 0 {
-			if copied, deliverErr = s.Store.SetFlags(destinationMailbox, copied, messages[number-1].Flags); deliverErr != nil {
-				_ = write("%s NO cannot copy message flags", tag)
-				return
+		if len(source.Flags) > 0 {
+			copied, err = s.Store.SetFlags(destinationMailbox, copied, source.Flags)
+			if err != nil {
+				return copied, err
 			}
 		}
-		updated, listErr := s.Store.List(destinationMailbox)
-		if listErr != nil {
-			_ = write("%s NO cannot locate copied message", tag)
-			return
+		return s.Store.SetInternalDate(destinationMailbox, copied, source.InternalDate)
+	}, func(message maildir.Message) error {
+		return s.Store.DeleteFrom(destinationMailbox, message)
+	})
+	if copyErr != nil {
+		_ = write("%s NO cannot copy messages", tag)
+		return
+	}
+	rollback := func() {
+		for index := len(copiedMessages) - 1; index >= 0; index-- {
+			_ = s.Store.DeleteFrom(destinationMailbox, copiedMessages[index])
 		}
-		for index, message := range updated {
+	}
+	updated, listErr := s.Store.List(destinationMailbox)
+	if listErr != nil {
+		rollback()
+		_ = write("%s NO cannot locate copied message", tag)
+		return
+	}
+	destinationUIDs := make([]int, 0, len(copiedMessages))
+	for _, copied := range copiedMessages {
+		found := false
+		for _, message := range updated {
 			if message.Filename == copied.Filename {
-				if uid {
-					destination = append(destination, int(message.UID))
-				} else {
-					destination = append(destination, index+1)
-				}
+				destinationUIDs = append(destinationUIDs, int(message.UID))
+				found = true
 				break
 			}
 		}
-	}
-	if destinationMailbox == state.mailbox {
-		updated, listErr := s.Store.List(state.mailbox)
-		if listErr != nil {
-			_ = write("%s NO cannot refresh copied mailbox", tag)
+		if !found {
+			rollback()
+			_ = write("%s NO cannot locate copied message", tag)
 			return
 		}
+	}
+	validity, _, stateErr := s.Store.UIDState(destinationMailbox)
+	if stateErr != nil {
+		rollback()
+		_ = write("%s NO destination mailbox UID state unavailable", tag)
+		return
+	}
+	if destinationMailbox == state.mailbox {
 		if _, syncErr, _ := syncSequenceAndNotify(state, updated, write, true); syncErr != nil {
 			return
 		}
 	}
-	if uid && len(destination) > 0 {
-		_ = write("%s OK [COPYUID 1 %s %s] COPY completed", tag, sequenceSet(source), sequenceSet(destination))
+	if len(destinationUIDs) > 0 {
+		_ = write("%s OK [COPYUID %d %s %s] COPY completed", tag, validity, sequenceSet(sourceUIDs), sequenceSet(destinationUIDs))
 		return
 	}
 	_ = write("%s OK COPY completed", tag)
+}
+
+func copyMessagesAtomically(source []maildir.Message, copyMessage func(maildir.Message) (maildir.Message, error), rollback func(maildir.Message) error) ([]maildir.Message, error) {
+	copied := make([]maildir.Message, 0, len(source))
+	rollbackCopied := func() {
+		for index := len(copied) - 1; index >= 0; index-- {
+			_ = rollback(copied[index])
+		}
+	}
+	for _, message := range source {
+		copy, err := copyMessage(message)
+		if err != nil {
+			if copy.Path != "" {
+				copied = append(copied, copy)
+			}
+			rollbackCopied()
+			return nil, err
+		}
+		copied = append(copied, copy)
+	}
+	return copied, nil
+}
+
+func (s *Server) renameInbox(sourceMailbox, destinationMailbox string) error {
+	exists, err := s.Store.MailboxExists(destinationMailbox)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return errors.New("destination mailbox already exists")
+	}
+	if err := s.Store.Ensure(destinationMailbox); err != nil {
+		return err
+	}
+	messages, err := s.Store.List(sourceMailbox)
+	if err != nil {
+		_ = s.Store.DeleteMailbox(destinationMailbox)
+		return err
+	}
+	type sourceCopy struct {
+		message maildir.Message
+		data    []byte
+	}
+	sources := make([]sourceCopy, 0, len(messages))
+	copied := make([]maildir.Message, 0, len(messages))
+	rollback := func() {
+		for index := len(copied) - 1; index >= 0; index-- {
+			_ = s.Store.DeleteFrom(destinationMailbox, copied[index])
+		}
+		_ = s.Store.DeleteMailbox(destinationMailbox)
+	}
+	for _, message := range messages {
+		data, readErr := s.Store.Read(message)
+		if readErr != nil {
+			rollback()
+			return readErr
+		}
+		sources = append(sources, sourceCopy{message: message, data: data})
+		newMessage, deliverErr := s.Store.Deliver(destinationMailbox, data)
+		if deliverErr != nil {
+			rollback()
+			return deliverErr
+		}
+		if len(message.Flags) > 0 {
+			newMessage, deliverErr = s.Store.SetFlags(destinationMailbox, newMessage, message.Flags)
+			if deliverErr != nil {
+				copied = append(copied, newMessage)
+				rollback()
+				return deliverErr
+			}
+		}
+		newMessage, deliverErr = s.Store.SetInternalDate(destinationMailbox, newMessage, message.InternalDate)
+		if deliverErr != nil {
+			copied = append(copied, newMessage)
+			rollback()
+			return deliverErr
+		}
+		copied = append(copied, newMessage)
+	}
+	deleted := 0
+	for _, source := range sources {
+		if err := s.Store.DeleteFrom(sourceMailbox, source.message); err != nil {
+			for index := 0; index < deleted; index++ {
+				restored, restoreErr := s.Store.Deliver(sourceMailbox, sources[index].data)
+				if restoreErr == nil && len(sources[index].message.Flags) > 0 {
+					restored, restoreErr = s.Store.SetFlags(sourceMailbox, restored, sources[index].message.Flags)
+				}
+				if restoreErr == nil {
+					_, _ = s.Store.SetInternalDate(sourceMailbox, restored, sources[index].message.InternalDate)
+				}
+			}
+			rollback()
+			return err
+		}
+		deleted++
+	}
+	return nil
 }
 
 func sequenceSet(numbers []int) string {
@@ -2346,33 +2674,4 @@ func parseLiteral(value string) (int, bool, bool) {
 
 func quoteIMAPString(value string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(value) + `"`
-}
-
-func tokenize(line string) []string {
-	var result []string
-	for len(line) > 0 {
-		line = strings.TrimLeft(line, " \t")
-		if line == "" {
-			break
-		}
-		if line[0] == '"' {
-			line = line[1:]
-			if end := strings.IndexByte(line, '"'); end >= 0 {
-				result = append(result, line[:end])
-				line = line[end+1:]
-			} else {
-				result = append(result, line)
-				break
-			}
-		} else {
-			end := strings.IndexAny(line, " \t")
-			if end < 0 {
-				result = append(result, line)
-				break
-			}
-			result = append(result, line[:end])
-			line = line[end:]
-		}
-	}
-	return result
 }

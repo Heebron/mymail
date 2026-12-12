@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -80,10 +81,811 @@ func (s *smtpTestSession) readLine() string {
 	return strings.TrimRight(line, "\r\n")
 }
 
+func (s *smtpTestSession) readReply() string {
+	s.t.Helper()
+	lines := s.readReplyLines()
+	return lines[len(lines)-1]
+}
+
+func (s *smtpTestSession) readReplyLines() []string {
+	s.t.Helper()
+	lines := []string{s.readLine()}
+	for len(lines[len(lines)-1]) > 3 && lines[len(lines)-1][3] == '-' {
+		lines = append(lines, s.readLine())
+	}
+	return lines
+}
+
 func (s *smtpTestSession) writeLine(line string) {
 	s.t.Helper()
 	if _, err := io.WriteString(s.conn, line+"\r\n"); err != nil {
 		s.t.Fatal(err)
+	}
+}
+
+func startSMTPDataSession(t *testing.T) (*smtpTestSession, *maildir.Store) {
+	t.Helper()
+	store, err := maildir.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{
+		Hostname: "mail.example.test",
+		Store:    store,
+		Resolve: func(address string) (string, bool) {
+			return "alice", strings.EqualFold(address, "alice@example.test")
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	session := startSMTPCommandSession(t, server)
+	session.writeLine("MAIL FROM:<sender@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("MAIL response = %q", response)
+	}
+	session.writeLine("RCPT TO:<alice@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("RCPT response = %q", response)
+	}
+	session.writeLine("DATA")
+	if response := session.readLine(); !strings.HasPrefix(response, "354 ") {
+		t.Fatalf("DATA response = %q", response)
+	}
+	return session, store
+}
+
+func startSMTPCommandSession(t *testing.T, server *Server) *smtpTestSession {
+	t.Helper()
+	session := startSMTPTestSession(t, server)
+	session.writeLine("EHLO client.example.test")
+	if response := session.readReply(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("EHLO response = %q", response)
+	}
+	return session
+}
+
+func startRelayTestPeer(t *testing.T, capabilities []string) (net.Conn, <-chan string, <-chan error) {
+	return startRelayTestPeerFor(t, capabilities, "sender@example.test", "recipient@remote.test")
+}
+
+func startRelayTestPeerFor(t *testing.T, capabilities []string, sender, recipient string) (net.Conn, <-chan string, <-chan error) {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	if err := serverConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	mailCommand := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		defer serverConn.Close()
+		reader := bufio.NewReader(serverConn)
+		writeLine := func(line string) error {
+			_, err := io.WriteString(serverConn, line+"\r\n")
+			return err
+		}
+		readLine := func() (string, error) {
+			line, err := reader.ReadString('\n')
+			return strings.TrimRight(line, "\r\n"), err
+		}
+		fail := func(err error) {
+			select {
+			case mailCommand <- "":
+			default:
+			}
+			done <- err
+		}
+		if err := writeLine("220 mx.remote.test ESMTP"); err != nil {
+			fail(err)
+			return
+		}
+		if command, err := readLine(); err != nil || command != "EHLO mail.example.test" {
+			if err == nil {
+				err = fmt.Errorf("command = %q, want EHLO mail.example.test", command)
+			}
+			fail(err)
+			return
+		}
+		responseLines := append([]string{"mx.remote.test"}, capabilities...)
+		for index, line := range responseLines {
+			separator := "-"
+			if index == len(responseLines)-1 {
+				separator = " "
+			}
+			if err := writeLine("250" + separator + line); err != nil {
+				fail(err)
+				return
+			}
+		}
+		mail, err := readLine()
+		if err != nil {
+			fail(err)
+			return
+		}
+		mailCommand <- mail
+		for _, exchange := range []struct{ command, response string }{
+			{command: "MAIL", response: "250 sender ok"},
+			{command: "RCPT TO:<" + recipient + ">", response: "250 recipient ok"},
+			{command: "DATA", response: "354 continue"},
+		} {
+			if exchange.command == "MAIL" {
+				if !strings.HasPrefix(mail, "MAIL FROM:<"+sender+">") {
+					fail(fmt.Errorf("MAIL command = %q", mail))
+					return
+				}
+			} else if command, err := readLine(); err != nil || command != exchange.command {
+				if err == nil {
+					err = fmt.Errorf("command = %q, want %q", command, exchange.command)
+				}
+				fail(err)
+				return
+			}
+			if err := writeLine(exchange.response); err != nil {
+				done <- err
+				return
+			}
+		}
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				done <- err
+				return
+			}
+			if line == ".\r\n" {
+				break
+			}
+		}
+		if err := writeLine("250 queued"); err != nil {
+			done <- err
+			return
+		}
+		if command, err := readLine(); err != nil || command != "QUIT" {
+			if err == nil {
+				err = fmt.Errorf("command = %q, want QUIT", command)
+			}
+			done <- err
+			return
+		}
+		done <- nil
+	}()
+	return clientConn, mailCommand, done
+}
+
+func TestRelayMXUsesImplicitMXFallback(t *testing.T) {
+	var dialed string
+	server := &Server{
+		LookupMX: func(context.Context, string) ([]*net.MX, error) { return nil, nil },
+		DialSMTP: func(_ context.Context, address string) (net.Conn, error) {
+			dialed = address
+			return nil, errors.New("test dial stop")
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	if err := server.relayMX(context.Background(), "sender@example.test", "recipient@remote.test", []byte("body")); err == nil {
+		t.Fatal("relayMX succeeded without an SMTP connection")
+	}
+	if dialed != "remote.test:25" {
+		t.Fatalf("implicit MX dial = %q, want remote.test:25", dialed)
+	}
+}
+
+func TestRelayMXUsesImplicitMXWhenMXLookupReportsNoRecords(t *testing.T) {
+	var dialed string
+	server := &Server{
+		LookupMX: func(_ context.Context, domain string) ([]*net.MX, error) {
+			return nil, &net.DNSError{Err: "no such host", Name: domain, IsNotFound: true}
+		},
+		LookupIP: func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.IPv4(192, 0, 2, 1)}}, nil
+		},
+		DialSMTP: func(_ context.Context, address string) (net.Conn, error) {
+			dialed = address
+			return nil, errors.New("test dial stop")
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	if err := server.relayMX(context.Background(), "sender@example.test", "recipient@remote.test", []byte("body")); err == nil {
+		t.Fatal("relayMX succeeded without an SMTP connection")
+	}
+	if dialed != "remote.test:25" {
+		t.Fatalf("implicit MX dial after empty MX lookup = %q, want remote.test:25", dialed)
+	}
+}
+
+func TestRelayMXTreatsNullMXAndNXDOMAINAsPermanent(t *testing.T) {
+	tests := []struct {
+		name     string
+		lookup   MXLookup
+		lookupIP IPLookup
+	}{
+		{
+			name: "null MX",
+			lookup: func(context.Context, string) ([]*net.MX, error) {
+				return []*net.MX{{Host: ".", Pref: 0}}, nil
+			},
+		},
+		{
+			name: "NXDOMAIN",
+			lookup: func(_ context.Context, domain string) ([]*net.MX, error) {
+				return nil, &net.DNSError{Err: "no such host", Name: domain, IsNotFound: true}
+			},
+			lookupIP: func(_ context.Context, domain string) ([]net.IPAddr, error) {
+				return nil, &net.DNSError{Err: "no such host", Name: domain, IsNotFound: true}
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dialed := false
+			server := &Server{
+				LookupMX: test.lookup,
+				LookupIP: test.lookupIP,
+				DialSMTP: func(context.Context, string) (net.Conn, error) {
+					dialed = true
+					return nil, errors.New("unexpected dial")
+				},
+				Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			}
+			err := server.relayMX(context.Background(), "sender@example.test", "recipient@remote.test", []byte("body"))
+			var response smtpResponseError
+			if !errors.As(err, &response) || response.Code != 556 {
+				t.Fatalf("relayMX error = %v, want permanent SMTP 556", err)
+			}
+			if dialed {
+				t.Fatal("relayMX dialed a host for a permanent domain failure")
+			}
+		})
+	}
+}
+
+func TestRelaySMTPNegotiatesSizeAnd8BitMIME(t *testing.T) {
+	data := []byte("Subject: size test\r\n\r\nbody \xff\r\n")
+	connection, mailCommand, done := startRelayTestPeer(t, []string{"SIZE 4096", "8BITMIME"})
+	_, _, _, err := relaySMTP(connection, "mail.example.test", "mx.remote.test", "sender@example.test", "recipient@remote.test", data, false, nil)
+	_ = connection.Close()
+	if err != nil {
+		t.Fatalf("relaySMTP() error = %v", err)
+	}
+	if command := <-mailCommand; command != fmt.Sprintf("MAIL FROM:<sender@example.test> SIZE=%d BODY=8BITMIME", len(data)) {
+		t.Fatalf("MAIL command = %q", command)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRelaySMTPRefusesUnsupported8BitAndPeerSizeLimit(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		capabilities []string
+		data         []byte
+		code         int
+	}{
+		{name: "8BITMIME unsupported", capabilities: []string{"SIZE 4096"}, data: []byte("body \xff"), code: 554},
+		{name: "peer SIZE exceeded", capabilities: []string{"SIZE 1", "8BITMIME"}, data: []byte("body"), code: 552},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			connection, mailCommand, done := startRelayTestPeer(t, test.capabilities)
+			_, _, _, err := relaySMTP(connection, "mail.example.test", "mx.remote.test", "sender@example.test", "recipient@remote.test", test.data, false, nil)
+			_ = connection.Close()
+			var response smtpResponseError
+			if !errors.As(err, &response) || response.Code != test.code {
+				t.Fatalf("relaySMTP() error = %v, want SMTP %d", err, test.code)
+			}
+			if command := <-mailCommand; command != "" {
+				t.Fatalf("relaySMTP() sent MAIL before rejecting message: %q", command)
+			}
+			if err := <-done; err == nil {
+				t.Fatal("peer unexpectedly completed SMTP exchange after client preflight rejection")
+			}
+		})
+	}
+}
+
+func startSplitFailureSession(t *testing.T, failures map[string]error, recipients []string, sender string) (*smtpTestSession, *maildir.Store, *[]string) {
+	t.Helper()
+	store, err := maildir.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempted []string
+	server := &Server{
+		Hostname: "mail.example.test",
+		Store:    store,
+		Resolve: func(address string) (string, bool) {
+			if strings.EqualFold(address, "sender@example.test") {
+				return "sender", true
+			}
+			return "", false
+		},
+		LocalDomain: func(domain string) bool { return strings.EqualFold(domain, "example.test") },
+		Authenticate: func(username, password string) bool {
+			return username == "alice" && password == "secret"
+		},
+		SplitForward: func(_ context.Context, _, recipient string, _ []byte, _ func(context.Context, string, string, []byte) error) error {
+			attempted = append(attempted, recipient)
+			return failures[recipient]
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	session := startSMTPCommandSession(t, server)
+	credentials := base64.StdEncoding.EncodeToString([]byte("\x00alice\x00secret"))
+	session.writeLine("AUTH PLAIN " + credentials)
+	if response := session.readLine(); !strings.HasPrefix(response, "235 ") {
+		t.Fatalf("AUTH response = %q", response)
+	}
+	session.writeLine("MAIL FROM:<" + sender + ">")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("MAIL response = %q", response)
+	}
+	for _, recipient := range recipients {
+		session.writeLine("RCPT TO:<" + recipient + ">")
+		if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+			t.Fatalf("RCPT %s response = %q", recipient, response)
+		}
+	}
+	session.writeLine("DATA")
+	if response := session.readLine(); !strings.HasPrefix(response, "354 ") {
+		t.Fatalf("DATA response = %q", response)
+	}
+	return session, store, &attempted
+}
+
+func TestSMTPPartialRelayFailureReturns250AndBounces(t *testing.T) {
+	permanentFailure := smtpResponseError{Code: 550, Text: "5.1.1 user unknown"}
+	session, store, attempted := startSplitFailureSession(t,
+		map[string]error{"failed@remote.test": permanentFailure},
+		[]string{"delivered@remote.test", "failed@remote.test"}, "sender@example.test")
+	message := []byte("From: sender@example.test\r\nSubject: partial delivery\r\n\r\nbody\r\n.\r\n")
+	if _, err := io.Copy(session.conn, bytes.NewReader(message)); err != nil {
+		t.Fatal(err)
+	}
+	if response := session.readLine(); !strings.HasPrefix(response, "250 2.0.0 ") {
+		t.Fatalf("DATA response = %q, want 250 for partial delivery", response)
+	}
+	if !slices.Equal(*attempted, []string{"delivered@remote.test", "failed@remote.test"}) {
+		t.Fatalf("attempted recipients = %v", *attempted)
+	}
+	session.writeLine("NOOP")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("NOOP response = %q", response)
+	}
+	bounces, err := store.List("sender")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bounces) != 1 {
+		t.Fatalf("sender mailbox messages = %d, want one DSN", len(bounces))
+	}
+	bounce, err := store.Read(bounces[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{
+		"Return-Path: <>\r\n",
+		"multipart/report; report-type=delivery-status",
+		"Final-Recipient: rfc822; failed@remote.test",
+		"Action: failed",
+		"Status: 5.1.1",
+		"Diagnostic-Code: smtp; 550 5.1.1 user unknown",
+		"Content-Type: text/rfc822-headers",
+	} {
+		if !bytes.Contains(bounce, []byte(expected)) {
+			t.Fatalf("DSN missing %q: %s", expected, bounce)
+		}
+	}
+}
+
+func TestSMTPAllPermanentRelayFailuresReturn554(t *testing.T) {
+	permanentFailure := smtpResponseError{Code: 550, Text: "5.1.1 user unknown"}
+	session, _, attempted := startSplitFailureSession(t,
+		map[string]error{"failed1@remote.test": permanentFailure, "failed2@remote.test": permanentFailure},
+		[]string{"failed1@remote.test", "failed2@remote.test"}, "sender@example.test")
+	if _, err := io.WriteString(session.conn, "From: sender@example.test\r\n\r\nbody\r\n.\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if response := session.readLine(); !strings.HasPrefix(response, "554 5.4.0 ") {
+		t.Fatalf("DATA response = %q, want permanent 554", response)
+	}
+	if !slices.Equal(*attempted, []string{"failed1@remote.test", "failed2@remote.test"}) {
+		t.Fatalf("attempted recipients = %v", *attempted)
+	}
+}
+
+func TestSMTPTemporaryRelayFailureReturns451(t *testing.T) {
+	session, _, attempted := startSplitFailureSession(t,
+		map[string]error{"temporary@remote.test": errors.New("connection timed out")},
+		[]string{"temporary@remote.test"}, "sender@example.test")
+	if _, err := io.WriteString(session.conn, "From: sender@example.test\r\n\r\nbody\r\n.\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if response := session.readLine(); !strings.HasPrefix(response, "451 4.4.0 ") {
+		t.Fatalf("DATA response = %q, want temporary 451", response)
+	}
+	if !slices.Equal(*attempted, []string{"temporary@remote.test"}) {
+		t.Fatalf("attempted recipients = %v", *attempted)
+	}
+}
+
+func TestSendBounceUsesNullReversePathForExternalSender(t *testing.T) {
+	connection, mailCommand, done := startRelayTestPeerFor(t, nil, "", "sender@remote.test")
+	server := &Server{
+		Hostname: "mail.example.test",
+		Resolve:  func(string) (string, bool) { return "", false },
+		LookupMX: func(context.Context, string) ([]*net.MX, error) {
+			return []*net.MX{{Host: "mx.remote.test", Pref: 10}}, nil
+		},
+		DialSMTP: func(context.Context, string) (net.Conn, error) { return connection, nil },
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	server.sendBounce(context.Background(), "sender@remote.test", []byte("Subject: original\r\n\r\nbody\r\n"), []recipientFailure{{Recipient: "failed@remote.test", Code: 550, Status: "5.1.1", Text: "unknown", Permanent: true}})
+	if command := <-mailCommand; command != "MAIL FROM:<>" {
+		t.Fatalf("bounce envelope command = %q, want MAIL FROM:<>", command)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSendBounceDoesNotBounceNullSender(t *testing.T) {
+	lookupCalled := false
+	server := &Server{
+		LookupMX: func(context.Context, string) ([]*net.MX, error) {
+			lookupCalled = true
+			return nil, errors.New("unexpected lookup")
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	server.sendBounce(context.Background(), "", []byte("Subject: original\r\n\r\nbody\r\n"), []recipientFailure{{Recipient: "failed@remote.test"}})
+	if lookupCalled {
+		t.Fatal("sendBounce attempted delivery for a null sender")
+	}
+}
+
+func TestSMTPEnhancedStatusCodesAndVRFY(t *testing.T) {
+	server := &Server{Hostname: "mail.example.test", Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	session := startSMTPTestSession(t, server)
+	session.writeLine("EHLO client.example.test")
+	capabilities := session.readReplyLines()
+	if !slices.Contains(capabilities, "250-ENHANCEDSTATUSCODES") {
+		t.Fatalf("EHLO capabilities = %#v, want ENHANCEDSTATUSCODES", capabilities)
+	}
+	session.writeLine("VRFY alice@example.test")
+	if response := session.readLine(); !strings.HasPrefix(response, "252 2.5.0 ") {
+		t.Fatalf("VRFY response = %q, want 252 2.5.0", response)
+	}
+}
+
+func TestSMTPHELOResetsTransactionAndRequiresDomain(t *testing.T) {
+	server := &Server{
+		Hostname: "mail.example.test",
+		Resolve:  func(address string) (string, bool) { return "alice", address == "alice@example.test" },
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	session := startSMTPCommandSession(t, server)
+	session.writeLine("MAIL FROM:<sender@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("MAIL response = %q", response)
+	}
+	session.writeLine("HELO next.example.test")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("HELO response = %q", response)
+	}
+	session.writeLine("RCPT TO:<alice@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "503 5.5.1 ") {
+		t.Fatalf("RCPT after HELO response = %q, want 503", response)
+	}
+	for _, command := range []string{"HELO", "EHLO"} {
+		session.writeLine(command)
+		if response := session.readLine(); !strings.HasPrefix(response, "501 5.5.4 ") {
+			t.Fatalf("%s without a domain response = %q, want 501", command, response)
+		}
+	}
+}
+
+func TestSMTPRejectsNestedMAILAndValidatesParameters(t *testing.T) {
+	server := &Server{
+		Hostname: "mail.example.test",
+		Resolve:  func(address string) (string, bool) { return "alice", address == "alice@example.test" },
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	session := startSMTPCommandSession(t, server)
+	session.writeLine("MAIL FROM:<sender@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("MAIL response = %q", response)
+	}
+	session.writeLine("MAIL FROM:<other@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "503 5.5.1 ") {
+		t.Fatalf("nested MAIL response = %q, want 503", response)
+	}
+	session.writeLine("RCPT TO:<alice@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("RCPT after nested MAIL response = %q", response)
+	}
+	session.writeLine("RSET")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("RSET response = %q", response)
+	}
+	for _, test := range []struct {
+		argument string
+		prefix   string
+	}{
+		{argument: "FROM:<sender@example.test> SIZE=999999999", prefix: "552 5.3.4 "},
+		{argument: "FROM:<sender@example.test> BODY=7BIT", prefix: "250 "},
+		{argument: "FROM:<sender@example.test> FOO=1", prefix: "555 5.5.4 "},
+		{argument: "FROM:<sender@example.test> BODY=8BIT", prefix: "555 5.5.4 "},
+	} {
+		session.writeLine("MAIL " + test.argument)
+		if response := session.readLine(); !strings.HasPrefix(response, test.prefix) {
+			t.Fatalf("MAIL %s response = %q, want prefix %q", test.argument, response, test.prefix)
+		}
+		session.writeLine("RSET")
+		if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+			t.Fatalf("RSET response = %q", response)
+		}
+	}
+	session.writeLine("MAIL FROM:<sender@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("MAIL response = %q", response)
+	}
+	session.writeLine("RCPT TO:<alice@example.test> FOO=1")
+	if response := session.readLine(); !strings.HasPrefix(response, "555 5.5.4 ") {
+		t.Fatalf("RCPT with unknown parameter response = %q, want 555", response)
+	}
+	session.writeLine("RCPT TO:<@route.example.test:alice@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("source-routed RCPT response = %q, want 250", response)
+	}
+	session.writeLine("RCPT TO:<" + strings.Repeat("a", 255) + ">")
+	if response := session.readLine(); !strings.HasPrefix(response, "501 5.5.4 ") {
+		t.Fatalf("overlong RCPT response = %q, want 501", response)
+	}
+}
+
+func TestSMTPBarePostmasterUsesHostnameAddress(t *testing.T) {
+	var resolved string
+	server := &Server{
+		Hostname: "mail.example.test",
+		Resolve: func(address string) (string, bool) {
+			resolved = address
+			return "postmaster", address == "postmaster@mail.example.test"
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	session := startSMTPCommandSession(t, server)
+	session.writeLine("MAIL FROM:<sender@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("MAIL response = %q", response)
+	}
+	session.writeLine("RCPT TO:<postmaster>")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("bare postmaster response = %q, want 250", response)
+	}
+	if resolved != "postmaster@mail.example.test" {
+		t.Fatalf("resolved postmaster address = %q", resolved)
+	}
+}
+
+func TestSMTPRecipientLimit(t *testing.T) {
+	server := &Server{
+		Hostname: "mail.example.test",
+		Resolve:  func(string) (string, bool) { return "alice", true },
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	session := startSMTPCommandSession(t, server)
+	session.writeLine("MAIL FROM:<sender@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("MAIL response = %q", response)
+	}
+	for range 100 {
+		session.writeLine("RCPT TO:<alice@example.test>")
+		if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+			t.Fatalf("recipient response before limit = %q", response)
+		}
+	}
+	session.writeLine("RCPT TO:<alice@example.test>")
+	if response := session.readLine(); !strings.HasPrefix(response, "452 4.5.3 ") {
+		t.Fatalf("101st recipient response = %q, want 452 4.5.3", response)
+	}
+}
+
+func TestSMTPAUTHResponseSyntaxAndAuthorizationIdentity(t *testing.T) {
+	server := &Server{
+		Hostname: "mail.example.test",
+		Authenticate: func(username, password string) bool {
+			return username == "alice" && password == "secret"
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	tests := []struct {
+		name              string
+		command           string
+		continuation      string
+		continuationReply string
+		finalReply        string
+	}{
+		{name: "empty initial response", command: "AUTH PLAIN =", finalReply: "501 5.5.2 "},
+		{name: "initial cancellation", command: "AUTH PLAIN *", finalReply: "501 5.0.0 "},
+		{name: "continuation cancellation", command: "AUTH PLAIN", continuation: "*", continuationReply: "334", finalReply: "501 5.0.0 "},
+		{name: "invalid base64", command: "AUTH PLAIN !", finalReply: "501 5.5.2 "},
+		{name: "mismatched authzid", command: "AUTH PLAIN " + base64.StdEncoding.EncodeToString([]byte("other\x00alice\x00secret")), finalReply: "535 5.7.8 authorization identity mismatch"},
+		{name: "matching authzid", command: "AUTH PLAIN " + base64.StdEncoding.EncodeToString([]byte("alice\x00alice\x00secret")), finalReply: "235 "},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			session := startSMTPCommandSession(t, server)
+			session.writeLine(test.command)
+			if test.continuation != "" {
+				if response := session.readLine(); !strings.HasPrefix(response, test.continuationReply) {
+					t.Fatalf("AUTH continuation response = %q, want %q", response, test.continuationReply)
+				}
+				session.writeLine(test.continuation)
+			}
+			if response := session.readLine(); !strings.HasPrefix(response, test.finalReply) {
+				t.Fatalf("AUTH response = %q, want prefix %q", response, test.finalReply)
+			}
+		})
+	}
+
+	t.Run("LOGIN invalid base64", func(t *testing.T) {
+		session := startSMTPCommandSession(t, server)
+		session.writeLine("AUTH LOGIN")
+		if response := session.readLine(); !strings.HasPrefix(response, "334 ") {
+			t.Fatalf("LOGIN challenge = %q", response)
+		}
+		session.writeLine("!")
+		if response := session.readLine(); !strings.HasPrefix(response, "501 5.5.2 ") {
+			t.Fatalf("invalid LOGIN response = %q, want 501 5.5.2", response)
+		}
+	})
+	t.Run("LOGIN cancellation", func(t *testing.T) {
+		session := startSMTPCommandSession(t, server)
+		session.writeLine("AUTH LOGIN")
+		if response := session.readLine(); !strings.HasPrefix(response, "334 ") {
+			t.Fatalf("LOGIN challenge = %q", response)
+		}
+		session.writeLine("*")
+		if response := session.readLine(); !strings.HasPrefix(response, "501 5.0.0 ") {
+			t.Fatalf("LOGIN cancellation response = %q, want 501 5.0.0", response)
+		}
+	})
+}
+
+func TestSMTPDataRequiresCRLFTerminatorAndUnstuffsDots(t *testing.T) {
+	session, store := startSMTPDataSession(t)
+	message := []byte("Subject: dot test\r\n\r\nbody\n.\n..dot\r\n.dotline\r\n.\r\n")
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(session.conn, bytes.NewReader(message))
+		writeDone <- err
+	}()
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("DATA completion response = %q", response)
+	}
+	messages, err := store.List("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 1 {
+		t.Fatalf("stored messages = %d, want 1", len(messages))
+	}
+	stored, err := os.ReadFile(messages[0].Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body, ok := bytes.Cut(stored, []byte("\r\n\r\n"))
+	if !ok {
+		t.Fatalf("stored message has no header/body separator: %q", stored)
+	}
+	wantBody := []byte("body\r\n.\r\n.dot\r\ndotline\r\n")
+	if !bytes.Equal(body, wantBody) {
+		t.Fatalf("stored body = %q, want %q", body, wantBody)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSMTPAddsTraceHeadersAndReplacesReturnPath(t *testing.T) {
+	session, store := startSMTPDataSession(t)
+	message := []byte("Return-Path: <spoof@example.test>\r\nSubject: trace test\r\n\r\nbody\r\n.\r\n")
+	if _, err := io.Copy(session.conn, bytes.NewReader(message)); err != nil {
+		t.Fatal(err)
+	}
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("DATA completion response = %q", response)
+	}
+	messages, err := store.List("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 1 {
+		t.Fatalf("stored messages = %d, want 1", len(messages))
+	}
+	stored, err := os.ReadFile(messages[0].Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(stored, []byte("Return-Path: <sender@example.test>\r\nReceived: from client.example.test ")) {
+		t.Fatalf("stored headers do not begin with Return-Path and Received: %q", stored)
+	}
+	if !bytes.Contains(stored, []byte(" with ESMTP; ")) {
+		t.Fatalf("Received header does not identify ESMTP: %q", stored)
+	}
+	if got := bytes.Count(stored, []byte("Return-Path:")); got != 1 {
+		t.Fatalf("Return-Path header count = %d, want 1", got)
+	}
+}
+
+func TestReceivedHeaderUsesRFC3848ProtocolNames(t *testing.T) {
+	tests := []struct {
+		name          string
+		tls           bool
+		authenticated bool
+		protocol      string
+	}{
+		{name: "cleartext", protocol: "ESMTP"},
+		{name: "encrypted", tls: true, protocol: "ESMTPS"},
+		{name: "authenticated", authenticated: true, protocol: "ESMTPA"},
+		{name: "encrypted and authenticated", tls: true, authenticated: true, protocol: "ESMTPSA"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			header := receivedHeader("mail.example.test", "192.0.2.1:25", "client.example.test", true, test.tls, test.authenticated)
+			if !bytes.Contains(header, []byte(" with "+test.protocol+"; ")) {
+				t.Fatalf("Received header = %q, want protocol %s", header, test.protocol)
+			}
+		})
+	}
+}
+
+func TestSMTPRejectsReceivedHopLimit(t *testing.T) {
+	session, store := startSMTPDataSession(t)
+	var message strings.Builder
+	for range 100 {
+		message.WriteString("Received: from relay.example.test\r\n")
+	}
+	message.WriteString("Subject: loop test\r\n\r\nbody\r\n.\r\n")
+	if _, err := io.WriteString(session.conn, message.String()); err != nil {
+		t.Fatal(err)
+	}
+	if response := session.readLine(); !strings.HasPrefix(response, "554 5.4.6 ") {
+		t.Fatalf("DATA completion response = %q, want 554 5.4.6", response)
+	}
+	messages, err := store.List("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 0 {
+		t.Fatalf("stored messages = %d, want 0", len(messages))
+	}
+}
+
+func TestSMTPOversizedDataDrainsAndKeepsSessionOpen(t *testing.T) {
+	session, _ := startSMTPDataSession(t)
+	if err := session.conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	prefix := []byte("Subject: oversized test\r\n\r\n")
+	suffix := []byte("\r\n.\r\n")
+	message := make([]byte, len(prefix)+maxMessageBytes+1+len(suffix))
+	copy(message, prefix)
+	for index := len(prefix); index < len(message)-len(suffix); index++ {
+		message[index] = 'x'
+	}
+	copy(message[len(message)-len(suffix):], suffix)
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(session.conn, bytes.NewReader(message))
+		writeDone <- err
+	}()
+	if response := session.readLine(); !strings.HasPrefix(response, "552 5.3.4 ") {
+		t.Fatalf("DATA completion response = %q, want 552 5.3.4", response)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatal(err)
+	}
+	session.writeLine("RSET")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("RSET response after oversized DATA = %q, want 250", response)
 	}
 }
 
@@ -174,6 +976,10 @@ func TestSMTPAuthenticatedSenderPolicy(t *testing.T) {
 	session.writeLine("MAIL FROM:<alice@example.test>")
 	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
 		t.Fatalf("owned MAIL FROM response = %q, want 250", response)
+	}
+	session.writeLine("RSET")
+	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
+		t.Fatalf("RSET response = %q, want 250", response)
 	}
 	session.writeLine("MAIL FROM:<>")
 	if response := session.readLine(); !strings.HasPrefix(response, "250 ") {
@@ -292,7 +1098,7 @@ func TestSMTPClosesAfterOverlongCommand(t *testing.T) {
 
 func TestReadDataStopsAtOversizedUnterminatedLine(t *testing.T) {
 	reader := bufio.NewReaderSize(strings.NewReader(strings.Repeat("x", maxMessageBytes+4)), 4096)
-	if _, err := readData(reader); err == nil {
+	if _, _, err := readData(reader); err == nil {
 		t.Fatal("readData accepted an overlong unterminated line")
 	}
 }
@@ -599,7 +1405,7 @@ func TestDeliverProcessedSignsOnceForMultipleForwardRecipients(t *testing.T) {
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	tx := transaction{from: "alice@example.test", forward: []string{"bob@remote.test", "carol@remote.test"}}
-	if err := server.deliverProcessed(context.Background(), tx, nil, []byte("From: alice@example.test\r\n\r\nbody")); err != nil {
+	if _, err := server.deliverProcessed(context.Background(), tx, nil, []byte("From: alice@example.test\r\n\r\nbody")); err != nil {
 		t.Fatalf("deliverProcessed: %v", err)
 	}
 	if got := signCalls.Load(); got != 1 {
@@ -751,7 +1557,7 @@ func TestForwardingSenderDomainWarning(t *testing.T) {
 				recipients[0] = "recipient@remote.test"
 			}
 			recipients = append(recipients, tt.additionalRecipients...)
-			err := server.deliverProcessed(context.Background(), transaction{
+			_, err := server.deliverProcessed(context.Background(), transaction{
 				from:    tt.sender,
 				forward: recipients,
 			}, nil, []byte(tt.message))
@@ -955,7 +1761,7 @@ func TestSMTPProcessesEachLocalMailboxSeparately(t *testing.T) {
 	if got, want := string(data), "Subject: original\r\n\r\nbody"; got != want {
 		t.Fatalf("original data = %q, want %q", got, want)
 	}
-	if err := server.deliverProcessed(context.Background(), tx, deliveries, data); err != nil {
+	if _, err := server.deliverProcessed(context.Background(), tx, deliveries, data); err != nil {
 		t.Fatal(err)
 	}
 	for _, mailbox := range []string{"alice", "bob"} {
@@ -970,7 +1776,7 @@ func TestSMTPProcessesEachLocalMailboxSeparately(t *testing.T) {
 		if readErr != nil {
 			t.Fatal(readErr)
 		}
-		want := []byte("X-Mailbox: " + mailbox + "\r\n\r\nbody")
+		want := []byte("Return-Path: <sender@example.test>\r\nX-Mailbox: " + mailbox + "\r\n\r\nbody")
 		if !bytes.Equal(got, want) {
 			t.Fatalf("%s message = %q, want %q", mailbox, got, want)
 		}
@@ -1025,9 +1831,9 @@ func TestParseSMTPPathAcceptsESMTPParameters(t *testing.T) {
 	if testSender == "" {
 		t.Fatal("MYMAIL_TEST_SENDER must be set before running tests")
 	}
-	address, ok := parseSMTPPath("FROM:<"+testSender+"> BODY=8BITMIME", "FROM:")
-	if !ok || address != testSender {
-		t.Fatalf("parseSMTPPath() = %q, %t; want %s, true", address, ok, testSender)
+	address, params, ok := parseSMTPPath("FROM:<"+testSender+"> BODY=8BITMIME", "FROM:")
+	if !ok || address != testSender || params["BODY"] != "8BITMIME" {
+		t.Fatalf("parseSMTPPath() = %q, %#v, %t; want %s, BODY=8BITMIME, true", address, params, ok, testSender)
 	}
 }
 
@@ -1246,8 +2052,14 @@ func TestSMTPDeliveryReachesResolvedInbox(t *testing.T) {
 		t.Fatalf("greeting = %q", got)
 	}
 	write("EHLO localhost")
-	for i := 0; i < 5; i++ {
-		readLine()
+	for {
+		response := readLine()
+		if strings.HasPrefix(response, "250 ") {
+			break
+		}
+		if !strings.HasPrefix(response, "250-") {
+			t.Fatalf("unexpected EHLO response = %q", response)
+		}
 	}
 	credentials := base64.StdEncoding.EncodeToString([]byte("\x00" + testUsername + "\x00changeit"))
 	write("AUTH PLAIN " + credentials)
@@ -1389,8 +2201,14 @@ func TestSMTPPluginErrorLogsAndDeliversOriginalMessage(t *testing.T) {
 		t.Fatalf("greeting = %q", got)
 	}
 	write("EHLO localhost")
-	for i := 0; i < 5; i++ {
-		readLine()
+	for {
+		response := readLine()
+		if strings.HasPrefix(response, "250 ") {
+			break
+		}
+		if !strings.HasPrefix(response, "250-") {
+			t.Fatalf("unexpected EHLO response = %q", response)
+		}
 	}
 	write("MAIL FROM:<sender@example.test>")
 	if got := readLine(); !strings.HasPrefix(got, "250 ") {
@@ -1423,8 +2241,9 @@ func TestSMTPPluginErrorLogsAndDeliversOriginalMessage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(got, []byte(original)) {
-		t.Fatalf("stored message = %q, want %q", got, original)
+	wantPrefix := []byte("Return-Path: <sender@example.test>\r\nReceived: from localhost (pipe) by mail.example.test with ESMTP; ")
+	if !bytes.HasPrefix(got, wantPrefix) || !bytes.HasSuffix(got, []byte(original)) {
+		t.Fatalf("stored message = %q, want trace headers followed by %q", got, original)
 	}
 	output := logs.String()
 	for _, expected := range []string{`msg="SMTP plugin failed"`, `error="processor broken failed: service unavailable"`, `msg="SMTP delivery completed"`} {
@@ -1542,8 +2361,14 @@ func TestSMTPDeliveryForwardsUnknownDomainToMX(t *testing.T) {
 		t.Fatalf("greeting = %q", got)
 	}
 	writeLine("EHLO sender.test")
-	for i := 0; i < 5; i++ {
-		readLine()
+	for {
+		response := readLine()
+		if strings.HasPrefix(response, "250 ") {
+			break
+		}
+		if !strings.HasPrefix(response, "250-") {
+			t.Fatalf("unexpected EHLO response = %q", response)
+		}
 	}
 	credentials := base64.StdEncoding.EncodeToString([]byte("\x00relay\x00secret"))
 	writeLine("AUTH PLAIN " + credentials)
@@ -1562,7 +2387,7 @@ func TestSMTPDeliveryForwardsUnknownDomainToMX(t *testing.T) {
 	if got := readLine(); !strings.HasPrefix(got, "354 ") {
 		t.Fatalf("DATA response = %q", got)
 	}
-	writeLine("From: sender@sender.test\r\nTo: recipient@remote.test\r\nSubject: relay test\r\n\r\n.dot-stuffed")
+	writeLine("From: sender@sender.test\r\nTo: recipient@remote.test\r\nSubject: relay test\r\n\r\n..dot-stuffed")
 	writeLine(".")
 	if got := readLine(); !strings.HasPrefix(got, "250 ") {
 		t.Fatalf("delivery response = %q", got)
@@ -1570,7 +2395,7 @@ func TestSMTPDeliveryForwardsUnknownDomainToMX(t *testing.T) {
 	if err := <-relayErrors; err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(relayed.String(), "..dot-stuffed\r\n") || !strings.Contains(relayed.String(), "Subject: relay test") {
+	if !strings.HasPrefix(relayed.String(), "Received: from sender.test (pipe) by mail.local.test with ESMTPA; ") || !strings.Contains(relayed.String(), "..dot-stuffed\r\n") || !strings.Contains(relayed.String(), "Subject: relay test") {
 		t.Fatalf("relayed message = %q", relayed.String())
 	}
 	if processor.calls != 0 {
@@ -1704,8 +2529,14 @@ func TestSMTPForwardingWithDKIM(t *testing.T) {
 		t.Fatalf("greeting = %q", got)
 	}
 	writeLine("EHLO sender.test")
-	for i := 0; i < 5; i++ {
-		readLine()
+	for {
+		response := readLine()
+		if strings.HasPrefix(response, "250 ") {
+			break
+		}
+		if !strings.HasPrefix(response, "250-") {
+			t.Fatalf("unexpected EHLO response = %q", response)
+		}
 	}
 	credentials := base64.StdEncoding.EncodeToString([]byte("\x00relay\x00secret"))
 	writeLine("AUTH PLAIN " + credentials)
@@ -2366,6 +3197,26 @@ func serveRelayTestPeer(connection net.Conn, serverConfig *tls.Config, advertise
 		}
 		return nil
 	}
+	readMail := func() error {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return err
+		}
+		command := strings.TrimRight(line, "\r\n")
+		prefix := "MAIL FROM:<sender@example.test>"
+		if !strings.HasPrefix(command, prefix) {
+			return fmt.Errorf("SMTP MAIL command = %q, want prefix %q", command, prefix)
+		}
+		parameters := strings.Fields(strings.TrimSpace(strings.TrimPrefix(command, prefix)))
+		if len(parameters) != 1 || !strings.HasPrefix(parameters[0], "SIZE=") {
+			return fmt.Errorf("SMTP MAIL parameters = %q, want SIZE", parameters)
+		}
+		size, err := strconv.ParseUint(strings.TrimPrefix(parameters[0], "SIZE="), 10, 64)
+		if err != nil || size > 52428800 {
+			return fmt.Errorf("SMTP SIZE parameter = %q, exceeds advertised peer limit", parameters[0])
+		}
+		return nil
+	}
 	if err := write("220 mx.remote.test ESMTP"); err != nil {
 		return err
 	}
@@ -2420,7 +3271,13 @@ func serveRelayTestPeer(connection net.Conn, serverConfig *tls.Config, advertise
 		{"RCPT TO:<recipient@remote.test>", "250 recipient ok"},
 		{"DATA", "354 continue"},
 	} {
-		if err := read(exchange.command); err != nil {
+		var err error
+		if exchange.command == "MAIL FROM:<sender@example.test>" {
+			err = readMail()
+		} else {
+			err = read(exchange.command)
+		}
+		if err != nil {
 			return err
 		}
 		if err := write(exchange.response); err != nil {

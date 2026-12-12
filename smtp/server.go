@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	mathrand "math/rand"
 	"mime"
 	"net"
 	"net/mail"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,6 +35,9 @@ const maxSMTPLineBytes = 16 << 10
 
 var errLineTooLong = errors.New("line too long")
 var errDKIMSigning = errors.New("DKIM signing failed")
+var smtp5xxPattern = regexp.MustCompile(`(?i)\bSMTP\s+5\d\d\b`)
+var smtpCodePattern = regexp.MustCompile(`(?i)\bSMTP\s+([245]\d\d)\b`)
+var enhancedStatusPattern = regexp.MustCompile(`\b([245]\.\d{1,3}\.\d{1,3})\b`)
 
 // Resolver maps a local recipient address to a mailbox name.
 type Resolver func(address string) (mailbox string, ok bool)
@@ -42,6 +47,9 @@ type DomainResolver func(domain string) bool
 
 // MXLookup resolves the MX records used for forwarding external recipients.
 type MXLookup func(context.Context, string) ([]*net.MX, error)
+
+// IPLookup resolves a domain's A and AAAA records.
+type IPLookup func(context.Context, string) ([]net.IPAddr, error)
 
 // SMTPDialer opens a connection to an external SMTP server.
 type SMTPDialer func(context.Context, string) (net.Conn, error)
@@ -86,6 +94,9 @@ type Server struct {
 	// LookupMX resolves external recipient domains. The system resolver is used
 	// when it is nil.
 	LookupMX MXLookup
+	// LookupIP resolves a domain when its MX lookup reports no records. The
+	// system resolver is used when it is nil.
+	LookupIP IPLookup
 	// DialSMTP connects to an external MX host. A 30-second dialer is used when
 	// it is nil.
 	DialSMTP SMTPDialer
@@ -331,6 +342,19 @@ type localDelivery struct {
 	message *plugins.Message
 }
 
+type recipientFailure struct {
+	Recipient string
+	Code      int
+	Status    string
+	Text      string
+	Permanent bool
+}
+
+type deliveryOutcome struct {
+	successes int
+	failures  []recipientFailure
+}
+
 // processLocalRecipients runs the processor chain once per local recipient.
 // Accepts and discards continue to the next recipient, but a reject or
 // temporary failure fails the whole message and is returned.
@@ -392,6 +416,8 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	var tx transaction
 	authenticated := false
 	authUser := ""
+	heloName := ""
+	esmtp := false
 
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Minute))
@@ -421,9 +447,16 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		logger.Info("SMTP action", "remote_addr", remoteAddr, "command", command, "arguments", smtpLogArgument(command, argument), "authenticated", authenticated, "sender", tx.from, "recipients", len(tx.recipients))
 		switch command {
 		case "EHLO", "HELO":
-			if strings.EqualFold(command, "EHLO") {
+			if !validSMTPHelloArgument(argument) {
+				_ = write("501 5.5.4 domain required")
+				continue
+			}
+			tx = transaction{}
+			heloName = argument
+			esmtp = command == "EHLO"
+			if esmtp {
 				startTLS := s.startTLSConfig() != nil && !tlsActive
-				if _, err := fmt.Fprintf(writer, "250-%s\r\n250-SIZE %d\r\n250-8BITMIME\r\n", s.Hostname, maxMessageBytes); err != nil {
+				if _, err := fmt.Fprintf(writer, "250-%s\r\n250-SIZE %d\r\n250-8BITMIME\r\n250-ENHANCEDSTATUSCODES\r\n", s.Hostname, maxMessageBytes); err != nil {
 					return
 				}
 				if startTLS {
@@ -467,6 +500,8 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			tx = transaction{}
 			authenticated = false
 			authUser = ""
+			heloName = ""
+			esmtp = false
 		case "AUTH":
 			if authenticated {
 				_ = write("503 5.5.1 already authenticated")
@@ -488,10 +523,18 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				_ = write("530 5.7.0 Must issue STARTTLS first")
 				continue
 			}
-			from, ok := parseSMTPPath(argument, "FROM:")
+			if tx.started {
+				_ = write("503 5.5.1 nested MAIL command")
+				continue
+			}
+			from, params, ok := parseSMTPPath(argument, "FROM:")
 			if !ok {
 				logger.Warn("SMTP MAIL rejected", "remote_addr", remoteAddr, "reason", "invalid sender")
 				_ = write("501 5.5.4 invalid sender")
+				continue
+			}
+			if response := validateMailParameters(params); response != "" {
+				_ = write("%s", response)
 				continue
 			}
 			if authenticated && s.SenderAllowed != nil && from != "" {
@@ -510,17 +553,32 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			if write("250 2.1.0 sender ok") != nil {
 				return
 			}
+		case "VRFY":
+			if write("252 2.5.0 cannot verify user, but will accept message and attempt delivery") != nil {
+				return
+			}
 		case "RCPT":
 			if !tx.started {
 				logger.Warn("SMTP recipient rejected", "remote_addr", remoteAddr, "reason", "MAIL required")
 				_ = write("503 5.5.1 send MAIL first")
 				continue
 			}
-			address, ok := parseSMTPPath(argument, "TO:")
+			address, params, ok := parseSMTPPath(argument, "TO:")
 			if !ok {
 				logger.Warn("SMTP recipient rejected", "remote_addr", remoteAddr, "reason", "invalid recipient")
 				_ = write("501 5.5.4 invalid recipient")
 				continue
+			}
+			if len(params) > 0 {
+				_ = write("555 5.5.4 unsupported RCPT parameter")
+				continue
+			}
+			if len(tx.recipients) >= 100 {
+				_ = write("452 4.5.3 too many recipients")
+				continue
+			}
+			if strings.EqualFold(address, "postmaster") {
+				address = "postmaster@" + s.Hostname
 			}
 			mailbox, exists := s.Resolve(address)
 			if exists {
@@ -565,12 +623,25 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				return
 			}
 			logger.Info("SMTP DATA started", "remote_addr", remoteAddr, "sender", tx.from, "recipients", len(tx.recipients))
-			data, readErr := readData(reader)
+			data, tooLarge, readErr := readData(reader)
 			if readErr != nil {
 				logger.Warn("SMTP DATA rejected", "remote_addr", remoteAddr, "error", readErr)
 				_ = write("552 5.3.4 message too large or malformed")
 				return
 			}
+			if tooLarge {
+				logger.Warn("SMTP DATA rejected", "remote_addr", remoteAddr, "reason", "message too large")
+				_ = write("552 5.3.4 message too large")
+				tx = transaction{}
+				continue
+			}
+			if countReceived(data) >= 100 {
+				logger.Warn("SMTP DATA rejected", "remote_addr", remoteAddr, "reason", "Received hop limit exceeded")
+				_ = write("554 5.4.6 too many Received headers")
+				tx = transaction{}
+				continue
+			}
+			data = append(receivedHeader(s.Hostname, remoteAddr, heloName, esmtp, tlsActive, authenticated), data...)
 			if authenticated {
 				fromAddresses, parseErr := messageFromAddresses(data)
 				if parseErr != nil {
@@ -621,13 +692,22 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 				logger.Info("SMTP message discarded", "remote_addr", remoteAddr)
 				_ = write("250 2.0.0 message accepted")
 			default:
-				if err := s.deliverProcessed(ctx, tx, deliveries, data); err != nil {
+				outcome, err := s.deliverProcessed(ctx, tx, deliveries, data)
+				if err != nil {
 					logger.Warn("SMTP delivery failed", "remote_addr", remoteAddr, "error", err)
 					if errors.Is(err, errDKIMSigning) {
 						_ = write("451 4.7.0 DKIM signing failed")
 					} else {
 						_ = write("451 4.3.0 delivery temporarily unavailable")
 					}
+				} else if len(outcome.failures) > 0 && outcome.successes > 0 {
+					logger.Warn("SMTP partial delivery", "remote_addr", remoteAddr, "delivered", outcome.successes, "failed", len(outcome.failures))
+					_ = write("250 2.0.0 message accepted for delivery")
+					s.sendBounce(ctx, tx.from, data, outcome.failures)
+				} else if len(outcome.failures) > 0 && allFailuresPermanent(outcome.failures) {
+					_ = write("554 5.4.0 all recipients failed permanently")
+				} else if len(outcome.failures) > 0 {
+					_ = write("451 4.4.0 all recipients failed temporarily")
 				} else {
 					logger.Info("SMTP delivery completed", "remote_addr", remoteAddr, "local_recipients", len(deliveries), "forwarded_recipients", len(tx.forward), "bytes", len(data))
 					_ = write("250 2.0.0 message accepted for delivery")
@@ -662,43 +742,73 @@ func (s *Server) deliver(ctx context.Context, tx transaction, message *plugins.M
 	for _, mailbox := range tx.mailboxes {
 		deliveries = append(deliveries, localDelivery{mailbox: mailbox, message: message})
 	}
-	return s.deliverProcessed(ctx, tx, deliveries, message.Data)
+	outcome, err := s.deliverProcessed(ctx, tx, deliveries, message.Data)
+	if err != nil {
+		return err
+	}
+	return outcomeError(outcome)
 }
 
 // deliverProcessed stores the accepted local deliveries and relays the
 // forwarded recipients, using the split forwarder when configured and direct
 // MX relay otherwise.
-func (s *Server) deliverProcessed(ctx context.Context, tx transaction, deliveries []localDelivery, forwardData []byte) error {
+func (s *Server) deliverProcessed(ctx context.Context, tx transaction, deliveries []localDelivery, forwardData []byte) (deliveryOutcome, error) {
 	s.warnIfForwardingSenderIsExternal(tx, forwardData)
+	var outcome deliveryOutcome
 	if len(tx.forward) > 0 {
 		signed, err := s.SignDKIM(tx.from, tx.forward, forwardData)
 		if err != nil {
-			return fmt.Errorf("%w: %w", errDKIMSigning, err)
+			return outcome, fmt.Errorf("%w: %w", errDKIMSigning, err)
 		}
 		forwardData = signed
 	}
 	for _, delivery := range deliveries {
-		delivered, err := s.Store.DeliverToFolder(delivery.mailbox, delivery.message.Folder, delivery.message.Data)
+		data := withReturnPath(tx.from, delivery.message.Data)
+		delivered, err := s.Store.DeliverToFolder(delivery.mailbox, delivery.message.Folder, data)
 		if err != nil {
-			return err
+			return outcome, err
 		}
-		s.logger().Info("SMTP local delivery completed", "mailbox", delivery.mailbox, "folder", delivery.message.Folder, "filename", delivered.Filename, "bytes", len(delivery.message.Data))
+		outcome.successes++
+		s.logger().Info("SMTP local delivery completed", "mailbox", delivery.mailbox, "folder", delivery.message.Folder, "filename", delivered.Filename, "bytes", len(data))
 	}
 	for _, recipient := range tx.forward {
+		var err error
 		if s.SplitForward != nil {
 			fallback := func(ctx context.Context, from, recipient string, data []byte) error {
 				return s.relayMX(ctx, from, recipient, data)
 			}
-			if err := s.SplitForward(ctx, tx.from, recipient, forwardData, fallback); err != nil {
-				return err
-			}
+			err = s.SplitForward(ctx, tx.from, recipient, forwardData, fallback)
 		} else {
-			if err := s.relayMX(ctx, tx.from, recipient, forwardData); err != nil {
-				return err
-			}
+			err = s.relayMX(ctx, tx.from, recipient, forwardData)
+		}
+		if err != nil {
+			failure := recipientFailureFromError(recipient, err)
+			outcome.failures = append(outcome.failures, failure)
+			s.logger().Warn("SMTP recipient delivery failed", "recipient", recipient, "permanent", failure.Permanent, "error", err)
+			continue
+		}
+		outcome.successes++
+	}
+	return outcome, nil
+}
+
+func outcomeError(outcome deliveryOutcome) error {
+	if len(outcome.failures) == 0 {
+		return nil
+	}
+	return fmt.Errorf("delivery to %s failed: %s", outcome.failures[0].Recipient, outcome.failures[0].Text)
+}
+
+func allFailuresPermanent(failures []recipientFailure) bool {
+	if len(failures) == 0 {
+		return false
+	}
+	for _, failure := range failures {
+		if !failure.Permanent {
+			return false
 		}
 	}
-	return nil
+	return true
 }
 
 // warnIfForwardingSenderIsExternal logs a warning when a message with a
@@ -772,7 +882,11 @@ func (s *Server) DeliverLocal(ctx context.Context, from, recipient string, data 
 	deliveries, result := s.processLocalRecipients(ctx, tx, data, "split")
 	switch result.Decision {
 	case plugins.Accept:
-		return s.deliverProcessed(ctx, transaction{from: from}, deliveries, data)
+		outcome, err := s.deliverProcessed(ctx, transaction{from: from}, deliveries, data)
+		if err != nil {
+			return err
+		}
+		return outcomeError(outcome)
 	case plugins.Discard:
 		return nil
 	case plugins.Reject:
@@ -794,7 +908,21 @@ func (s *Server) Submit(ctx context.Context, from, recipient string, data []byte
 		return s.DeliverLocal(ctx, from, recipient, data)
 	}
 	tx := transaction{started: true, from: from, forward: []string{recipient}}
-	return s.deliverProcessed(ctx, tx, nil, data)
+	outcome, err := s.deliverProcessed(ctx, tx, nil, data)
+	if err != nil {
+		return err
+	}
+	return outcomeError(outcome)
+}
+
+func (s *Server) sendBounce(ctx context.Context, sender string, original []byte, failures []recipientFailure) {
+	if strings.TrimSpace(sender) == "" || sender == "<>" || len(failures) == 0 {
+		return
+	}
+	dsn := buildDSN(s.Hostname, sender, original, failures, time.Now())
+	if err := s.Submit(ctx, "", sender, dsn); err != nil {
+		s.logger().Warn("SMTP delivery status notification failed", "recipient", sender, "error", err)
+	}
 }
 
 // SignDKIM adds a DKIM signature when configured.
@@ -832,14 +960,55 @@ func (s *Server) relayMX(ctx context.Context, from, recipient string, data []byt
 	records, err := lookup(ctx, domain)
 	if err != nil {
 		s.logger().Warn("SMTP MX lookup failed", "domain", domain, "recipient", recipient, "error", err)
-		return fmt.Errorf("lookup MX for %s: %w", domain, err)
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+			addresses, ipErr := s.lookupIP(ctx, domain)
+			if ipErr != nil {
+				var ipDNSErr *net.DNSError
+				if errors.As(ipErr, &ipDNSErr) && ipDNSErr.IsNotFound {
+					permanent := smtpResponseError{Code: 556, Text: "5.1.10 recipient domain does not exist"}
+					return fmt.Errorf("lookup address records for %s: %w", domain, permanent)
+				}
+				return fmt.Errorf("lookup address records for %s: %w", domain, ipErr)
+			}
+			if len(addresses) == 0 {
+				permanent := smtpResponseError{Code: 556, Text: "5.1.10 recipient domain has no mail hosts"}
+				return fmt.Errorf("lookup address records for %s: %w", domain, permanent)
+			}
+			records = []*net.MX{{Host: domain}}
+		} else {
+			return fmt.Errorf("lookup MX for %s: %w", domain, err)
+		}
 	}
 	if len(records) == 0 {
-		s.logger().Warn("SMTP forwarding unavailable", "domain", domain, "recipient", recipient, "reason", "no MX record")
-		return fmt.Errorf("domain %s has no MX record", domain)
+		records = []*net.MX{{Host: domain}}
 	}
-	records = append([]*net.MX(nil), records...)
+	usable := make([]*net.MX, 0, len(records))
+	for _, record := range records {
+		if record == nil {
+			continue
+		}
+		if strings.TrimSpace(record.Host) == "." {
+			permanent := smtpResponseError{Code: 556, Text: "5.1.10 recipient domain does not accept mail"}
+			return fmt.Errorf("forward message to %s: %w", recipient, permanent)
+		}
+		usable = append(usable, record)
+	}
+	records = usable
+	if len(records) == 0 {
+		return errors.New("no usable MX record")
+	}
 	sort.SliceStable(records, func(i, j int) bool { return records[i].Pref < records[j].Pref })
+	for start := 0; start < len(records); {
+		end := start + 1
+		for end < len(records) && records[end].Pref == records[start].Pref {
+			end++
+		}
+		mathrand.Shuffle(end-start, func(i, j int) {
+			records[start+i], records[start+j] = records[start+j], records[start+i]
+		})
+		start = end
+	}
 	var lastErr error
 	for _, record := range records {
 		host := strings.TrimSuffix(strings.TrimSpace(record.Host), ".")
@@ -872,7 +1041,7 @@ func (s *Server) relayMX(ctx context.Context, from, recipient string, data []byt
 		}
 		s.logger().Warn("SMTP forwarding attempt failed", "domain", domain, "recipient", recipient, "mx_host", host, "message_id", messageID, "error", relayErr)
 		lastErr = relayErr
-		if response, ok := relayErr.(smtpResponseError); ok && response.Code >= 500 && response.Code < 600 {
+		if isPermanent(relayErr) {
 			break
 		}
 	}
@@ -880,6 +1049,13 @@ func (s *Server) relayMX(ctx context.Context, from, recipient string, data []byt
 		lastErr = errors.New("no usable MX record")
 	}
 	return fmt.Errorf("forward message to %s: %w", recipient, lastErr)
+}
+
+func (s *Server) lookupIP(ctx context.Context, domain string) ([]net.IPAddr, error) {
+	if s.LookupIP != nil {
+		return s.LookupIP(ctx, domain)
+	}
+	return net.DefaultResolver.LookupIPAddr(ctx, domain)
 }
 
 // dialSMTP opens a connection to an MX host using the configured dialer, or
@@ -904,6 +1080,72 @@ type smtpResponseError struct {
 }
 
 func (e smtpResponseError) Error() string { return fmt.Sprintf("SMTP %d %s", e.Code, e.Text) }
+
+func smtpResponseFromError(err error) (smtpResponseError, bool) {
+	var response smtpResponseError
+	if errors.As(err, &response) {
+		return response, true
+	}
+	var responsePointer *smtpResponseError
+	if errors.As(err, &responsePointer) && responsePointer != nil {
+		return *responsePointer, true
+	}
+	return smtpResponseError{}, false
+}
+
+func isPermanent(err error) bool {
+	if err == nil {
+		return false
+	}
+	if response, ok := smtpResponseFromError(err); ok {
+		return response.Code >= 500 && response.Code < 600
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		return true
+	}
+	return smtp5xxPattern.MatchString(err.Error())
+}
+
+func recipientFailureFromError(recipient string, err error) recipientFailure {
+	text := err.Error()
+	code := 0
+	if response, ok := smtpResponseFromError(err); ok {
+		code = response.Code
+		if response.Text != "" {
+			text = response.Text
+		}
+	} else if match := smtpCodePattern.FindStringSubmatchIndex(err.Error()); len(match) == 4 {
+		code, _ = strconv.Atoi(err.Error()[match[2]:match[3]])
+		text = err.Error()[match[1]:]
+	}
+	permanent := isPermanent(err)
+	if code == 0 {
+		if permanent {
+			code = 554
+		} else {
+			code = 451
+		}
+	}
+	status := ""
+	if match := enhancedStatusPattern.FindStringSubmatchIndex(strings.TrimSpace(text)); len(match) == 4 && match[0] == 0 {
+		trimmed := strings.TrimSpace(text)
+		status = trimmed[match[2]:match[3]]
+		text = strings.TrimSpace(trimmed[match[1]:])
+	}
+	if status == "" {
+		if permanent {
+			status = "5.4.0"
+		} else {
+			status = "4.4.0"
+		}
+	}
+	text = cleanReason(text, "delivery failed")
+	if len(text) > 512 {
+		text = text[:512]
+	}
+	return recipientFailure{Recipient: recipient, Code: code, Status: status, Text: text, Permanent: permanent}
+}
 
 // errSMTPStartTLSHandshake identifies a failed relay STARTTLS handshake, which
 // relayMX treats as a reason to retry the MX host in plaintext.
@@ -951,7 +1193,21 @@ func relaySMTP(connection net.Conn, hostname, mxHost, from, recipient string, da
 			return "", tlsUsed, tlsVerified, err
 		}
 	}
-	if err := sendSMTPCommand(reader, writer, 250, "MAIL FROM:<%s>", from); err != nil {
+	messageSize := smtpMessageSize(data)
+	mailCommand := fmt.Sprintf("MAIL FROM:<%s>", from)
+	if hasSMTPCapability(capabilities, "SIZE") {
+		if peerLimit, ok := smtpSizeLimit(capabilities); ok && messageSize > peerLimit {
+			return "", tlsUsed, tlsVerified, smtpResponseError{Code: 552, Text: "5.3.4 message exceeds peer SIZE limit"}
+		}
+		mailCommand += fmt.Sprintf(" SIZE=%d", messageSize)
+	}
+	if contains8BitData(data) {
+		if !hasSMTPCapability(capabilities, "8BITMIME") {
+			return "", tlsUsed, tlsVerified, smtpResponseError{Code: 554, Text: "5.6.3 peer does not support 8BITMIME"}
+		}
+		mailCommand += " BODY=8BITMIME"
+	}
+	if err := sendSMTPCommand(reader, writer, 250, "%s", mailCommand); err != nil {
 		return "", tlsUsed, tlsVerified, err
 	}
 	if err := sendSMTPCommand(reader, writer, 250, "RCPT TO:<%s>", recipient); err != nil {
@@ -973,6 +1229,49 @@ func relaySMTP(connection net.Conn, hostname, mxHost, from, recipient string, da
 	_, _ = fmt.Fprint(writer, "QUIT\r\n")
 	_ = writer.Flush()
 	return "250 " + strings.TrimSpace(response), tlsUsed, tlsVerified, nil
+}
+
+func smtpSizeLimit(capabilities []string) (uint64, bool) {
+	for _, line := range capabilities {
+		if len(line) < 4 {
+			continue
+		}
+		fields := strings.Fields(line[4:])
+		if len(fields) == 0 || !strings.EqualFold(fields[0], "SIZE") || len(fields) < 2 {
+			continue
+		}
+		limit, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return limit, true
+	}
+	return 0, false
+}
+
+func smtpMessageSize(data []byte) uint64 {
+	normalized := append([]byte(nil), data...)
+	normalized = bytes.ReplaceAll(normalized, []byte("\r\n"), []byte("\n"))
+	normalized = bytes.ReplaceAll(normalized, []byte("\r"), []byte("\n"))
+	if len(normalized) == 0 || normalized[len(normalized)-1] != '\n' {
+		normalized = append(normalized, '\n')
+	}
+	size := uint64(len(normalized))
+	for _, character := range normalized {
+		if character == '\n' {
+			size++
+		}
+	}
+	return size
+}
+
+func contains8BitData(data []byte) bool {
+	for _, character := range data {
+		if character >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
 // sendSMTPHello greets the server with EHLO and returns its advertised
@@ -1152,8 +1451,9 @@ func recipientDomain(address string) (string, bool) {
 // attempts are reported to the peer with an SMTP response and the
 // conversation continues.
 func (s *Server) authenticate(ctx context.Context, argument string, reader *bufio.Reader, write func(string, ...any) error, authenticated *bool, authUser *string, remoteAddr string, authConnection *auth.Connection) error {
-	mechanism, initial, _ := strings.Cut(argument, " ")
+	mechanism, initial, hasInitial := strings.Cut(argument, " ")
 	mechanism = strings.ToUpper(mechanism)
+	initial = strings.TrimSpace(initial)
 	username := ""
 	logResult := func(success bool, reason string) {
 		s.logger().Info("SMTP authentication", "remote_addr", remoteAddr, "mechanism", mechanism, "username", username, "success", success, "reason", reason)
@@ -1183,51 +1483,100 @@ func (s *Server) authenticate(ctx context.Context, argument string, reader *bufi
 		logResult(false, reason)
 		return write(response)
 	}
+	syntaxError := func(response, reason string) error {
+		logResult(false, reason)
+		return write(response)
+	}
+	readResponse := func() (string, bool, error) {
+		line, err := readLimitedAuthLine(reader, write)
+		if err != nil {
+			return "", false, err
+		}
+		response := strings.TrimSpace(line)
+		if response == "*" {
+			logResult(false, "authentication cancelled")
+			return "", true, write("501 5.0.0 authentication cancelled")
+		}
+		return response, false, nil
+	}
+	decodeResponse := func(response string) ([]byte, error) {
+		if response == "=" {
+			return nil, nil
+		}
+		return base64.StdEncoding.DecodeString(response)
+	}
 	if s.Authenticate == nil && s.AuthenticateContext == nil {
 		logResult(false, "authentication unavailable")
 		return write("502 5.5.1 authentication unavailable")
 	}
 	var password string
 	if mechanism == "PLAIN" {
-		if initial == "" {
+		if hasInitial && initial == "*" {
+			logResult(false, "authentication cancelled")
+			return write("501 5.0.0 authentication cancelled")
+		}
+		if !hasInitial {
 			if err := write("334 "); err != nil {
 				return err
 			}
-			line, err := readLimitedAuthLine(reader, write)
+			response, cancelled, err := readResponse()
 			if err != nil {
 				return err
 			}
-			initial = strings.TrimSpace(line)
+			if cancelled {
+				return nil
+			}
+			initial, hasInitial = response, true
 		}
-		decoded, err := base64.StdEncoding.DecodeString(initial)
+		decoded, err := decodeResponse(initial)
+		if err != nil {
+			return syntaxError("501 5.5.2 invalid base64 response", "invalid base64 response")
+		}
 		parts := strings.Split(string(decoded), "\x00")
-		if err != nil || len(parts) != 3 {
-			return failAuthentication("535 5.7.8 invalid credentials", "invalid credentials")
+		if len(parts) != 3 {
+			return syntaxError("501 5.5.2 invalid PLAIN response", "invalid PLAIN response")
 		}
 		username, password = parts[1], parts[2]
+		if parts[0] != "" && parts[0] != username {
+			return failAuthentication("535 5.7.8 authorization identity mismatch", "authorization identity mismatch")
+		}
 	} else if mechanism == "LOGIN" {
-		if err := write("334 VXNlcm5hbWU6"); err != nil {
-			return err
+		if hasInitial && initial == "*" {
+			logResult(false, "authentication cancelled")
+			return write("501 5.0.0 authentication cancelled")
 		}
-		line, err := readLimitedAuthLine(reader, write)
-		if err != nil {
-			return err
+		usernameResponse := initial
+		if !hasInitial {
+			if err := write("334 VXNlcm5hbWU6"); err != nil {
+				return err
+			}
+			response, cancelled, err := readResponse()
+			if err != nil {
+				return err
+			}
+			if cancelled {
+				return nil
+			}
+			usernameResponse = response
 		}
-		usernameBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(line))
+		usernameBytes, err := decodeResponse(usernameResponse)
 		if err != nil {
-			return failAuthentication("535 5.7.8 invalid credentials", "invalid credentials")
+			return syntaxError("501 5.5.2 invalid base64 response", "invalid base64 response")
 		}
 		username = string(usernameBytes)
 		if err := write("334 UGFzc3dvcmQ6"); err != nil {
 			return err
 		}
-		line, err = readLimitedAuthLine(reader, write)
+		passwordResponse, cancelled, err := readResponse()
 		if err != nil {
 			return err
 		}
-		passwordBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(line))
+		if cancelled {
+			return nil
+		}
+		passwordBytes, err := decodeResponse(passwordResponse)
 		if err != nil {
-			return failAuthentication("535 5.7.8 invalid credentials", "invalid credentials")
+			return syntaxError("501 5.5.2 invalid base64 response", "invalid base64 response")
 		}
 		password = string(passwordBytes)
 	} else {
@@ -1284,43 +1633,260 @@ func smtpLogArgument(command, argument string) string {
 	return argument
 }
 
-// parseSMTPPath extracts the address from a path such as
-// "FROM:<sender@example.test>", validating the given prefix.
-func parseSMTPPath(argument, prefix string) (string, bool) {
+func validSMTPHelloArgument(argument string) bool {
+	return argument != "" && len(argument) <= 255 && !strings.ContainsAny(argument, " \t\r\n\x00")
+}
+
+func validateMailParameters(params map[string]string) string {
+	names := make([]string, 0, len(params))
+	for name := range params {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		value := params[name]
+		switch name {
+		case "SIZE":
+			size, err := strconv.ParseUint(value, 10, 64)
+			if err != nil {
+				if errors.Is(err, strconv.ErrRange) {
+					return "552 5.3.4 message size exceeds fixed maximum message size"
+				}
+				return "501 5.5.4 invalid SIZE parameter"
+			}
+			if size > maxMessageBytes {
+				return "552 5.3.4 message size exceeds fixed maximum message size"
+			}
+		case "BODY":
+			if !strings.EqualFold(value, "7BIT") && !strings.EqualFold(value, "8BITMIME") {
+				return "555 5.5.4 unsupported BODY parameter"
+			}
+		default:
+			return "555 5.5.4 unsupported MAIL parameter"
+		}
+	}
+	return ""
+}
+
+// parseSMTPPath extracts the address and ESMTP parameters from a path such as
+// "FROM:<sender@example.test> BODY=8BITMIME", validating the given prefix.
+func parseSMTPPath(argument, prefix string) (string, map[string]string, bool) {
 	if len(argument) < len(prefix) || !strings.EqualFold(argument[:len(prefix)], prefix) {
-		return "", false
+		return "", nil, false
 	}
 	path := strings.TrimSpace(argument[len(prefix):])
 	if len(path) < 2 || path[0] != '<' {
-		return "", false
+		return "", nil, false
 	}
-	closing := strings.IndexByte(path, '>')
-	if closing < 1 || (closing+1 < len(path) && path[closing+1] != ' ' && path[closing+1] != '\t') {
-		return "", false
+	closing := smtpPathClose(path)
+	if closing < 0 {
+		return "", nil, false
 	}
-	return strings.TrimSpace(path[1:closing]), true
+	if closing+1 < len(path) && path[closing+1] != ' ' && path[closing+1] != '\t' {
+		return "", nil, false
+	}
+	rawAddress := path[1:closing]
+	if len(rawAddress)+2 > 256 {
+		return "", nil, false
+	}
+	address, ok := stripSMTPSourceRoute(rawAddress)
+	if !ok || (address == "" && !strings.EqualFold(prefix, "FROM:")) || !validSMTPMailboxLengths(address) {
+		return "", nil, false
+	}
+	params := make(map[string]string)
+	for _, parameter := range strings.Fields(path[closing+1:]) {
+		name, value, hasValue := strings.Cut(parameter, "=")
+		if !hasValue || name == "" || !validSMTPParameterName(name) {
+			return "", nil, false
+		}
+		name = strings.ToUpper(name)
+		if _, exists := params[name]; exists {
+			return "", nil, false
+		}
+		params[name] = value
+	}
+	if len(params) == 0 {
+		params = nil
+	}
+	return address, params, true
 }
 
-// readData reads the DATA payload up to the terminating dot, undoing dot
+func smtpPathClose(path string) int {
+	quoted := false
+	escaped := false
+	for index := 1; index < len(path); index++ {
+		character := path[index]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quoted && character == '\\' {
+			escaped = true
+			continue
+		}
+		if character == '"' {
+			quoted = !quoted
+			continue
+		}
+		if character == '>' && !quoted {
+			return index
+		}
+	}
+	return -1
+}
+
+func stripSMTPSourceRoute(address string) (string, bool) {
+	if !strings.HasPrefix(address, "@") {
+		return address, true
+	}
+	quoted := false
+	escaped := false
+	bracketed := false
+	for index := 0; index < len(address); index++ {
+		character := address[index]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quoted && character == '\\' {
+			escaped = true
+			continue
+		}
+		if character == '"' && !bracketed {
+			quoted = !quoted
+			continue
+		}
+		if quoted {
+			continue
+		}
+		switch character {
+		case '[':
+			bracketed = true
+		case ']':
+			bracketed = false
+		case ':':
+			if validSMTPSourceRoute(address[:index]) && index+1 < len(address) {
+				return address[index+1:], true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func validSMTPSourceRoute(route string) bool {
+	for _, hop := range strings.Split(route, ",") {
+		if len(hop) < 2 || hop[0] != '@' || strings.ContainsAny(hop[1:], " \t<>") {
+			return false
+		}
+	}
+	return true
+}
+
+func validSMTPMailboxLengths(address string) bool {
+	if len(address) > 254 {
+		return false
+	}
+	separator := -1
+	quoted := false
+	escaped := false
+	bracketed := false
+	for index := 0; index < len(address); index++ {
+		character := address[index]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quoted && character == '\\' {
+			escaped = true
+			continue
+		}
+		if character == '"' && !bracketed {
+			quoted = !quoted
+			continue
+		}
+		if quoted {
+			continue
+		}
+		switch character {
+		case '[':
+			bracketed = true
+		case ']':
+			bracketed = false
+		case '@':
+			separator = index
+		}
+	}
+	if separator < 0 {
+		return len(address) <= 64
+	}
+	return separator <= 64 && len(address)-separator-1 <= 255
+}
+
+func validSMTPParameterName(name string) bool {
+	for _, character := range name {
+		if (character < 'A' || character > 'Z') && (character < 'a' || character > 'z') && (character < '0' || character > '9') && character != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// readData reads the DATA payload up to the CRLF-terminated dot, undoing dot
 // stuffing and enforcing the maximum message size.
-func readData(reader *bufio.Reader) ([]byte, error) {
+func readData(reader *bufio.Reader) ([]byte, bool, error) {
 	data := make([]byte, 0, 4096)
+	tooLarge := false
 	for {
-		remaining := maxMessageBytes - len(data)
-		line, err := readLimitedLine(reader, remaining+3)
+		lineLimit := 3
+		if !tooLarge {
+			lineLimit = maxMessageBytes - len(data) + 3
+		}
+		line, lineTooLong, err := readDataLine(reader, lineLimit)
 		if err != nil {
-			return nil, err
+			return nil, tooLarge, err
 		}
-		trimmed := strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-		if trimmed == "." {
-			return data, nil
+		if !lineTooLong && bytes.Equal(line, []byte(".\r\n")) {
+			return data, tooLarge, nil
 		}
-		if strings.HasPrefix(trimmed, "..") {
+		if tooLarge {
+			continue
+		}
+		if lineTooLong {
+			tooLarge = true
+			data = nil
+			continue
+		}
+		if bytes.HasPrefix(line, []byte(".")) && bytes.HasSuffix(line, []byte("\r\n")) {
 			line = line[1:]
 		}
+		if len(data)+len(line) > maxMessageBytes {
+			tooLarge = true
+			data = nil
+			continue
+		}
 		data = append(data, line...)
-		if len(data) > maxMessageBytes {
-			return nil, errors.New("message too large")
+	}
+}
+
+func readDataLine(reader *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	line := make([]byte, 0, min(maxBytes, 4096))
+	tooLong := false
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		if !tooLong {
+			if len(line)+len(fragment) > maxBytes {
+				tooLong = true
+				line = nil
+			} else {
+				line = append(line, fragment...)
+			}
+		}
+		if err == nil {
+			return line, tooLong, nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return nil, tooLong, err
 		}
 	}
 }
