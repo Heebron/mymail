@@ -23,10 +23,13 @@ all: build
 
 build: $(BINARIES)
 
-image: compress-mymail
+push: mymail-push spamd-push
+	@echo pushing both images
+
+mymail-image: compress-mymail
 	docker build --tag $(IMAGE_TAG) .
 
-push: image
+mymail-push: mymail-image
 	docker push $(IMAGE_TAG)
 
 spamd-image:
